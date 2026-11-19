@@ -15,6 +15,7 @@ mod lights;
 mod load;
 mod pictures;
 mod style;
+mod text_transform;
 mod toasts;
 mod updates;
 mod views;

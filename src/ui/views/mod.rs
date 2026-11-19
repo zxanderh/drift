@@ -30,6 +30,7 @@ pub fn workspace(ui: &mut egui::Ui, ws: &mut Workspace, look: Look, updates: &Up
     let p = colors();
     let mut request = None;
     if ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::R))) {
+        super::text_transform::reload(ui.ctx());
         ws.refresh();
     }
     // ⌘1–⌘4: the tabs, in the top bar's order (those shown). One turned off while

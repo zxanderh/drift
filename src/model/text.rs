@@ -3,7 +3,7 @@
 //! its text and loses its markup.
 
 /// How a run of text is drawn.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct Span {
     pub bold: bool,
     pub italic: bool,
@@ -12,6 +12,9 @@ pub struct Span {
     pub code: bool,
     pub mention: bool,
     pub link: Option<String>,
+    /// Local display overrides from text-transform.json.
+    pub color: Option<[u8; 3]>,
+    pub tooltip: Option<String>,
     /// The text is an emoji the service has a picture of, by its key.
     pub emoji: Option<String>,
     /// The text is the name of whoever wrote a quoted message, by their id (Teams
@@ -20,7 +23,7 @@ pub struct Span {
 }
 
 /// A run of text in one style. Line breaks are `\n` inside the text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Inline {
     pub text: String,
     pub span: Span,
@@ -271,8 +274,8 @@ impl Builder {
             code: has(&["code"]),
             mention: has(&["mention"]),
             link: self.stack.iter().rev().find_map(|o| o.link.clone()),
-            emoji: None,
             author: self.stack.iter().rev().find_map(|o| o.author.clone()),
+            ..Span::default()
         }
     }
 

@@ -221,6 +221,8 @@ fn split_matches<'a>(text: &'a str, query: &str) -> Vec<(&'a str, bool)> {
 
 /// A message's text: styled runs, wrapped to the width there is; links open.
 pub fn rich_text(ui: &mut Ui, pictures: &mut Pictures, body: &[Inline], color: Color32) {
+    let transformed = super::text_transform::display(ui.ctx(), body);
+    let body = transformed.as_deref().unwrap_or(body);
     let p = colors();
     let mut lines: Vec<Vec<(&str, &Inline)>> = vec![Vec::new()];
     for run in body {
@@ -275,26 +277,43 @@ pub fn rich_text(ui: &mut Ui, pictures: &mut Pictures, body: &[Inline], color: C
                     } else {
                         ty::body()
                     };
-                    let mut rich = RichText::new(text).font(font.clone()).color(if s.mention { p.accent } else { color });
-                    if s.italic {
-                        rich = rich.italics();
-                    }
-                    if s.strike {
-                        rich = rich.strikethrough();
-                    }
-                    if s.underline {
-                        rich = rich.underline();
-                    }
-                    if s.code {
-                        rich = rich.background_color(p.code);
-                    }
+                    let color = s.color.map_or_else(
+                        || if s.mention || s.link.is_some() { p.accent } else { color },
+                        |[r, g, b]| Color32::from_rgb(r, g, b),
+                    );
+                    let rich = |text: &str| {
+                        let mut rich = RichText::new(text).font(font.clone()).color(color);
+                        if s.italic {
+                            rich = rich.italics();
+                        }
+                        if s.strike {
+                            rich = rich.strikethrough();
+                        }
+                        if s.underline {
+                            rich = rich.underline();
+                        }
+                        if s.code {
+                            rich = rich.background_color(p.code);
+                        }
+                        rich
+                    };
+                    let label = |ui: &mut Ui, rich| {
+                        let response = selectable(ui, egui::Label::new(rich));
+                        if let Some(tooltip) = &s.tooltip {
+                            response.on_hover_text(tooltip);
+                        }
+                    };
                     let highlight = HIGHLIGHT.with(|h| h.borrow().clone());
                     match (&s.link, highlight) {
                         // A link is text like the rest (selected and copied with it, wrapped
                         // when long) that opens its address when clicked.
                         (Some(url), _) => {
-                            let link = selectable(ui, egui::Label::new(rich.color(p.accent)).sense(Sense::click()));
-                            let link = link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
+                            let link = selectable(ui, egui::Label::new(rich(text)).sense(Sense::click()));
+                            let link = link.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let link = match &s.tooltip {
+                                Some(tooltip) => link.on_hover_text(format!("{tooltip}\n{url}")),
+                                None => link.on_hover_text(url),
+                            };
                             if link.clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                             }
@@ -303,16 +322,16 @@ pub fn rich_text(ui: &mut Ui, pictures: &mut Pictures, body: &[Inline], color: C
                         (None, Some(query)) if text.to_lowercase().contains(&query) => {
                             // The found text, marked; the rest as it is.
                             for (part, hit) in split_matches(text, &query) {
-                                let mut piece = RichText::new(part).font(font.clone()).color(if hit { MARK_TEXT } else { color });
+                                let mut piece = rich(part);
                                 if hit {
-                                    piece = piece.background_color(MARK);
+                                    piece = piece.color(MARK_TEXT).background_color(MARK);
                                 }
-                                selectable(ui, egui::Label::new(piece));
+                                label(ui, piece);
                             }
                         }
                         // Message text can be selected and copied (across runs and lines too).
                         (None, _) => {
-                            selectable(ui, egui::Label::new(rich));
+                            label(ui, rich(text));
                         }
                     }
                 }

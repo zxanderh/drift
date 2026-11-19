@@ -118,6 +118,40 @@ in the background (checked against the release's SHA-256 sums) and offers *Resta
 update* in the top bar; quitting installs it too. Turn it off under your picture
 (*Update automatically*), or update from a terminal with `drift update`.
 
+## Customize displayed message text
+
+Put `text-transform.json` in drift's settings directory. After saving changes,
+press Ctrl+R (Cmd+R on macOS) to refresh and apply them. On Linux the directory is
+`~/.config/drift/` by default, or `$XDG_CONFIG_HOME/drift/` if set. Use
+`~/Library/Application Support/drift/` on macOS and `%APPDATA%\drift\` on Windows.
+
+```json
+[
+  {
+    "pattern": "\\b(DENT-[0-9]+)\\b",
+    "text": "Ticket $1",
+    "url": "https://tickets.example.com/browse/$1",
+    "tooltip": "Open ticket $1",
+    "bold": true,
+    "color": "#2584B8"
+  }
+]
+```
+
+Only `pattern` is required. Use Rust [regex syntax](https://docs.rs/regex/latest/regex/#syntax)
+for the pattern and `$0`, `$1`, or `${name}` for captures in `text`, `url`, and
+`tooltip`. Omit `text` to keep the matching words, or set it to `""` to hide them.
+Use `bold`, `italic`, `underline`, `strikethrough`, and `code` with `true` or
+`false`. Omitted styles are inherited. Replacement text starts with the style of
+the first character it replaces. Colors use `#RRGGBB`. Links require an HTTPS
+destination, which is shown alongside the tooltip. Tooltips also work on plain text.
+
+Rules run in file order against the original displayed text. The first rule wins
+where matches overlap. They apply to paragraphs, table cells, and quoted text and
+can match across changes in formatting. Existing links, mentions, emoji, and
+standalone code blocks keep their original rendering. The transforms affect local
+message display and leave the Teams message, edit composer, and forwarding intact.
+
 ## Releases
 
 Every commit to `main` that passes CI is tagged with the next patch version
