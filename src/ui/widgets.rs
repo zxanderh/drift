@@ -194,6 +194,48 @@ pub fn set_highlight(query: Option<String>) {
     HIGHLIGHT.with(|h| *h.borrow_mut() = query.map(|q| q.to_lowercase()));
 }
 
+/// Use the composer's Markdown formatting in both editable and displayed text.
+pub fn markdown_job(text: &str, show_marks: bool) -> egui::text::LayoutJob {
+    let p = colors();
+    let looks = crate::model::markdown::looks(text);
+    let mut job = egui::text::LayoutJob::default();
+    let mut start = 0;
+    while start < text.len() {
+        let look = looks[start];
+        let mut end = start + 1;
+        while end < text.len() && (looks[end] == look || !text.is_char_boundary(end)) {
+            end += 1;
+        }
+        if show_marks || !look.mark {
+            let font = if look.code {
+                ty::code()
+            } else if look.bold {
+                ty::body_strong()
+            } else {
+                ty::body()
+            };
+            let color = if look.mark {
+                p.faint
+            } else if look.quote {
+                p.dim
+            } else {
+                p.text
+            };
+            let mut format = egui::TextFormat::simple(font, color);
+            format.italics = look.italic || look.quote;
+            if look.strike {
+                format.strikethrough = Stroke::new(1.0, color);
+            }
+            if look.code && !look.mark {
+                format.background = p.code;
+            }
+            job.append(&text[start..end], 0.0, format);
+        }
+        start = end;
+    }
+    job
+}
+
 /// `text` cut where `query` occurs: (part, is a match).
 fn split_matches<'a>(text: &'a str, query: &str) -> Vec<(&'a str, bool)> {
     if query.is_empty() {
@@ -300,7 +342,7 @@ pub fn rich_text(ui: &mut Ui, pictures: &mut Pictures, body: &[Inline], color: C
                     let label = |ui: &mut Ui, rich| {
                         let response = selectable(ui, egui::Label::new(rich));
                         if let Some(tooltip) = &s.tooltip {
-                            response.on_hover_text(tooltip);
+                            response.on_hover_ui(|ui| super::tooltip::show(ui, tooltip, None));
                         }
                     };
                     let highlight = HIGHLIGHT.with(|h| h.borrow().clone());
@@ -311,7 +353,7 @@ pub fn rich_text(ui: &mut Ui, pictures: &mut Pictures, body: &[Inline], color: C
                             let link = selectable(ui, egui::Label::new(rich(text)).sense(Sense::click()));
                             let link = link.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let link = match &s.tooltip {
-                                Some(tooltip) => link.on_hover_text(format!("{tooltip}\n{url}")),
+                                Some(tooltip) => link.on_hover_ui(|ui| super::tooltip::show(ui, tooltip, Some(url))),
                                 None => link.on_hover_text(url),
                             };
                             if link.clicked() {

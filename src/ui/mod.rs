@@ -17,6 +17,7 @@ mod pictures;
 mod style;
 mod text_transform;
 mod toasts;
+mod tooltip;
 mod updates;
 mod views;
 mod widgets;

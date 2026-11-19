@@ -1,6 +1,6 @@
 //! Local regex rules for the displayed copy of a message's styled text.
 
-use crate::model::text::{Inline, Span};
+use crate::model::text::{Inline, Span, Tooltip};
 use eframe::egui::{
     Context,
     cache::{ComputerMut, FrameCache},
@@ -18,7 +18,10 @@ struct Rule {
     pattern: Regex,
     text: Option<String>,
     url: Option<String>,
-    tooltip: Option<String>,
+    #[serde(default, deserialize_with = "tooltip_template")]
+    tooltip: Option<Arc<str>>,
+    #[serde(rename = "tooltipContext")]
+    tooltip_context: Option<String>,
     bold: Option<bool>,
     italic: Option<bool>,
     underline: Option<bool>,
@@ -31,6 +34,20 @@ struct Rule {
 
 fn pattern<'de, D: Deserializer<'de>>(d: D) -> Result<Regex, D::Error> {
     Regex::new(&String::deserialize(d)?).map_err(D::Error::custom)
+}
+
+fn tooltip_template<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<str>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Template {
+        Text(String),
+        Lines(Vec<String>),
+    }
+
+    Ok(Option::<Template>::deserialize(d)?.map(|template| match template {
+        Template::Text(text) => text.into(),
+        Template::Lines(lines) => lines.join("\n").into(),
+    }))
 }
 
 fn color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 3]>, D::Error> {
@@ -90,6 +107,7 @@ pub fn reload(ctx: &Context) {
     if let Some(rules) = load() {
         RULES.set(rules);
         ctx.memory_mut(|memory| *memory.caches.cache::<DisplayCache>() = DisplayCache::default());
+        super::tooltip::clear(ctx);
     }
 }
 
@@ -106,7 +124,7 @@ struct Edit<'a> {
     rule: &'a Rule,
     text: Option<String>,
     url: Option<String>,
-    tooltip: Option<String>,
+    tooltip: Option<Arc<Tooltip>>,
 }
 
 impl Edit<'_> {
@@ -165,7 +183,17 @@ fn transform(runs: &[Inline], rules: &[Rule]) -> Option<Vec<Inline>> {
             } else {
                 None
             };
-            edits.insert(start, Edit { end, rule, text: expand(&rule.text, &captures), url, tooltip: expand(&rule.tooltip, &captures) });
+            let tooltip = rule.tooltip.as_ref().map(|template| {
+                let arguments: Vec<_> = captures.iter().map(|matched| matched.map_or("", |m| m.as_str()).to_owned()).collect();
+                let named = rule
+                    .pattern
+                    .capture_names()
+                    .zip(&arguments)
+                    .filter_map(|(name, value)| Some((name?.to_owned(), value.clone())))
+                    .collect();
+                Arc::new(Tooltip { template: template.clone(), context: rule.tooltip_context.clone(), captures: arguments, named })
+            });
+            edits.insert(start, Edit { end, rule, text: expand(&rule.text, &captures), url, tooltip });
         }
     }
     if edits.is_empty() {
@@ -224,7 +252,9 @@ mod tests {
         assert_eq!(shown.iter().map(|r| r.text.as_str()).collect::<String>(), "Check Ticket DENT-42 and Ticket DENT-81.");
         let span = &shown[1].span;
         assert_eq!(span.link.as_deref(), Some("https://tickets.example.com/DENT-42"));
-        assert_eq!(span.tooltip.as_deref(), Some("Open DENT-42"));
+        let tooltip = span.tooltip.as_deref().unwrap();
+        assert_eq!(&*tooltip.template, "Open $0");
+        assert_eq!(tooltip.captures, ["DENT-42", "DENT-42"]);
         assert_eq!(span.color, Some([35, 181, 175]));
         assert!(span.bold && span.italic && span.underline && span.strike && span.code);
         assert_eq!(original[0].text, "Check DENT-42 and DENT-81.");
@@ -239,7 +269,7 @@ mod tests {
         assert_eq!((&*prefix.text, &*label.text, &*number.text, &*suffix.text), ("Déjà ", "réf-", "42", " finished"));
         assert!(!label.span.bold && number.span.bold);
         assert!(label.span.italic && number.span.italic);
-        assert_eq!(number.span.tooltip.as_deref(), Some("A reference"));
+        assert_eq!(&*number.span.tooltip.as_ref().unwrap().template, "A reference");
         assert!(!suffix.span.italic);
     }
 
@@ -264,5 +294,18 @@ mod tests {
     fn invalid_patterns_and_colors_are_reported() {
         assert!(serde_json::from_str::<Rule>(r#"{"pattern":"("}"#).is_err());
         assert!(serde_json::from_str::<Rule>(r##"{"pattern":"ok", "color":"#wrong"}"##).is_err());
+    }
+
+    #[test]
+    fn reads_multiline_tooltips_and_a_context_command() {
+        let rules: Vec<Rule> = serde_json::from_str(
+            r#"[{"pattern":"(?<id>DENT-[0-9]+)","tooltip":["**$id**","","${status}"],"tooltipContext":"lookup \"$1\""}]"#,
+        )
+        .unwrap();
+        let shown = transform(&runs("DENT-42"), &rules).unwrap();
+        let tooltip = shown[0].span.tooltip.as_deref().unwrap();
+        assert_eq!(&*tooltip.template, "**$id**\n\n${status}");
+        assert_eq!(tooltip.context.as_deref(), Some("lookup \"$1\""));
+        assert_eq!(tooltip.named, [("id".to_owned(), "DENT-42".to_owned())]);
     }
 }

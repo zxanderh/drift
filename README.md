@@ -146,6 +146,33 @@ Use `bold`, `italic`, `underline`, `strikethrough`, and `code` with `true` or
 the first character it replaces. Colors use `#RRGGBB`. Links require an HTTPS
 destination, which is shown alongside the tooltip. Tooltips also work on plain text.
 
+Use a string or an array of strings for `tooltip`. Array entries are shown on
+separate lines. Tooltips support Markdown bold, italic, strikethrough, and code.
+For dynamic values, `tooltipContext` runs a Bash command that prints a JSON
+object. Refer to a property with `${name}`. Regex captures take precedence if
+the names overlap. Inline `${{ command }}` inserts the command's stdout.
+
+```json
+[
+  {
+    "pattern": "\\b(DENT-[0-9]+)\\b",
+    "tooltipContext": "printf '%s' '{\"status\":\"Open\"}'",
+    "tooltip": [
+      "**$1**",
+      "*Status* ${status}",
+      "${{ printf 'Ticket %s' \"$1\" }}"
+    ]
+  }
+]
+```
+
+Commands run when the tooltip opens and use `bash` from `PATH`. Use `"$0"` for
+the whole match and `"$1"`, `"$2"`, and so on for capture groups inside commands.
+Named captures are available as `DRIFT_CAPTURE_name` and JSON properties as
+`DRIFT_CONTEXT_name` for shell-compatible names. Use `$$` for a literal dollar
+sign in tooltip text. The commands share a five-second timeout and each can
+return up to 64 KiB. Only use commands you trust in this local file.
+
 Rules run in file order against the original displayed text. The first rule wins
 where matches overlap. They apply to paragraphs, table cells, and quoted text and
 can match across changes in formatting. Existing links, mentions, emoji, and

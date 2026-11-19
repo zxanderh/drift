@@ -2,6 +2,17 @@
 //! quotes, code) of styled runs the UI can lay out. Anything it doesn't know keeps
 //! its text and loses its markup.
 
+use std::sync::Arc;
+
+/// A tooltip from a local rule, with the captures from its message match.
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Tooltip {
+    pub template: Arc<str>,
+    pub context: Option<String>,
+    pub captures: Vec<String>,
+    pub named: Vec<(String, String)>,
+}
+
 /// How a run of text is drawn.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct Span {
@@ -14,7 +25,7 @@ pub struct Span {
     pub link: Option<String>,
     /// Local display overrides from text-transform.json.
     pub color: Option<[u8; 3]>,
-    pub tooltip: Option<String>,
+    pub tooltip: Option<Arc<Tooltip>>,
     /// The text is an emoji the service has a picture of, by its key.
     pub emoji: Option<String>,
     /// The text is the name of whoever wrote a quoted message, by their id (Teams
