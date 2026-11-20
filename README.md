@@ -42,6 +42,9 @@ a fraction of the memory the official app keeps busy doing nothing.
   it or open its link; your own also to edit or delete; click a reaction to add
   yours (or take it back), or react with any emoji (☺ in the bar over a message).
   Reactions and emoji are Teams' own, in colour
+- **Choose quick reactions:** select *Customize reaction hotbar…* from a message's
+  *More actions* or right-click menu. Pick an emoji for each slot, use *Remove* to
+  show fewer reactions, or restore the defaults. *Done* saves the bar's order
 - **Write like in Teams:** Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``,
   code blocks, lists, `>` quotes, links), `@` to mention a colleague, ↑ in an empty box
   to edit your last message, Esc to cancel a quote or an edit

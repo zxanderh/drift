@@ -67,6 +67,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace) {
                 top_at: None,
                 custom_emoji: &custom_emoji,
                 recent_emoji: &recent_emoji,
+                reaction_hotbar: &ws.reaction_hotbar,
                 new_after: None,
                 new_scrolled: true,
                 members: &[],

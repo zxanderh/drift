@@ -270,6 +270,7 @@ pub fn workspace(ui: &mut egui::Ui, ws: &mut Workspace, look: Look, updates: &Up
     }
     remind::show(ui.ctx(), ws);
     profile::show(ui.ctx(), ws);
+    emoji_picker::edit_reactions(ui.ctx(), ws);
     call::show(ui.ctx(), ws);
     start_up(ui.ctx(), ws);
     if let Some(viewing) = ws.viewing.clone() {

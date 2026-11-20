@@ -5,7 +5,8 @@ use crate::model::emoji::{self, Emoji};
 use crate::model::{CustomEmoji, Picture};
 use crate::ui::pictures::Pictures;
 use crate::ui::style::{colors, typography as ty};
-use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Ui, pos2, vec2};
+use crate::ui::{widgets, workspace::Workspace};
+use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Ui, vec2};
 
 const CELL: f32 = 36.0;
 const COLUMNS: usize = 9;
@@ -30,11 +31,11 @@ pub struct Pick {
 
 /// One cell of the grid.
 #[derive(Clone, Copy)]
-struct Item<'a> {
+pub(super) struct Item<'a> {
     key: &'a str,
     /// The character, for Teams' own (drawn until the picture is in).
     ch: Option<&'a str>,
-    name: &'a str,
+    pub(super) name: &'a str,
 }
 
 impl<'a> Item<'a> {
@@ -46,13 +47,45 @@ impl<'a> Item<'a> {
         Item { key: &e.key, ch: None, name: &e.name }
     }
 
+    pub(super) fn reaction(key: &'a str, custom: &'a [CustomEmoji]) -> Item<'a> {
+        if let Some(emoji) = custom.iter().find(|e| e.key == key) {
+            return Item::custom(emoji);
+        }
+        let item = emoji::by_key(key);
+        let ch = emoji::DEFAULT_REACTIONS.iter().find(|(k, _)| *k == key).map(|(_, ch)| *ch).or_else(|| item.map(|e| e.ch));
+        Item { key, ch, name: item.map_or_else(|| key.split(';').next().unwrap_or(key), |e| e.name) }
+    }
+
+    pub(super) fn button(self, pictures: &mut Pictures, side: f32) -> egui::Button<'a> {
+        match pictures.get(&Picture::Emoji(self.key.to_owned())) {
+            Some(texture) => egui::Button::image(egui::Image::new((texture, vec2(side, side)))),
+            None => egui::Button::new(RichText::new(self.ch.unwrap_or("·")).size(side * 0.8)),
+        }
+    }
+
+    pub(super) fn paint(self, ui: &Ui, pictures: &mut Pictures, center: egui::Pos2, side: f32) {
+        match pictures.get(&Picture::Emoji(self.key.to_owned())) {
+            Some(texture) => egui::Image::new((texture, vec2(side, side))).paint_at(ui, Rect::from_center_size(center, vec2(side, side))),
+            None => {
+                ui.painter().text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    self.ch.unwrap_or("·"),
+                    egui::FontId::proportional(side * 0.8),
+                    colors().text,
+                );
+            }
+        }
+    }
+
     fn pick(self) -> Pick {
         Pick { key: self.key.to_string(), text: self.ch.map_or_else(|| format!(":{}:", self.name), str::to_string) }
     }
 }
 
 /// The picker; returns the emoji clicked (or the first one found when Enter is
-/// pressed in the search field). `recent` are keys, the latest first.
+/// pressed in the search field). `recent` are keys, the latest first. Menus can
+/// focus the search immediately without taking focus away from other dialog controls.
 pub fn show(
     ui: &mut Ui,
     pictures: &mut Pictures,
@@ -60,6 +93,7 @@ pub fn show(
     salt: &str,
     custom: &[CustomEmoji],
     recent: &[String],
+    focus_search: bool,
 ) -> Option<Pick> {
     let p = colors();
     let width = CELL * COLUMNS as f32;
@@ -71,14 +105,16 @@ pub fn show(
         .desired_width(width)
         .margin(egui::Margin::symmetric(8, 6));
     let response = ui.add(field);
-    if !response.has_focus() && !response.lost_focus() {
+    if focus_search && !response.has_focus() && !response.lost_focus() {
         response.request_focus();
     }
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     ui.add_space(6.0);
 
     let mut picked = None;
-    egui::ScrollArea::vertical().id_salt(("emoji-grid", salt)).max_height(HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+    // Leave room for the hotbar editor's controls on short windows.
+    let height = (ui.ctx().content_rect().height() - 258.0).clamp(CELL, HEIGHT);
+    egui::ScrollArea::vertical().id_salt(("emoji-grid", salt)).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let query = picker.query.trim().to_lowercase();
         if query.is_empty() {
@@ -148,20 +184,115 @@ fn grid<'a>(ui: &mut Ui, pictures: &mut Pictures, items: &[Item<'a>]) -> Option<
             if response.hovered() {
                 ui.painter().rect_filled(cell.shrink(1.0), CornerRadius::same(8), p.hover);
             }
-            match pictures.get(&Picture::Emoji(item.key.to_string())) {
-                Some(texture) => {
-                    let image = Rect::from_center_size(cell.center(), vec2(26.0, 26.0));
-                    ui.painter().image(texture, image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
-                }
-                None => {
-                    let shown = item.ch.unwrap_or("·");
-                    ui.painter().text(cell.center(), egui::Align2::CENTER_CENTER, shown, egui::FontId::proportional(20.0), p.text);
-                }
-            }
+            item.paint(ui, pictures, cell.center(), 26.0);
             if response.clicked() {
                 picked = Some(*item);
             }
         }
     }
     picked
+}
+
+const HOTBAR_SLOTS: usize = emoji::DEFAULT_REACTIONS.len();
+
+pub struct ReactionEditor {
+    keys: Vec<String>,
+    picker: Picker,
+    slot: usize,
+}
+
+impl ReactionEditor {
+    pub fn new(keys: Vec<String>) -> Self {
+        let slot = if keys.len() < HOTBAR_SLOTS { keys.len() } else { 0 };
+        Self { keys, picker: Picker::default(), slot }
+    }
+
+    fn choose(&mut self, key: String) {
+        match (self.slot < self.keys.len(), self.keys.iter().position(|k| *k == key)) {
+            (true, Some(existing)) => self.keys.swap(self.slot, existing),
+            (true, None) => self.keys[self.slot] = key,
+            (false, Some(existing)) => self.slot = existing,
+            (false, None) => self.keys.push(key),
+        }
+    }
+}
+
+pub fn edit_reactions(ctx: &egui::Context, ws: &mut Workspace) {
+    let Some(editor) = &mut ws.reaction_editor else { return };
+    let p = colors();
+    let frame = egui::Frame::new().fill(p.panel).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(22));
+    let response = egui::Modal::new(egui::Id::unique("reaction-hotbar-editor")).frame(frame).show(ctx, |ui| {
+        ui.label(RichText::new("Customize reaction hotbar").font(ty::title()).color(p.text));
+        ui.label(RichText::new("Select a slot, then pick an emoji.").font(ty::small()).color(p.dim));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            for slot in 0..(editor.keys.len() + 1).min(HOTBAR_SLOTS) {
+                let (button, label) = match editor.keys.get(slot) {
+                    Some(key) => {
+                        let item = Item::reaction(key, &ws.custom_emoji);
+                        (item.button(&mut ws.pictures, 24.0), format!("Slot {} · {}", slot + 1, item.name))
+                    }
+                    None => (egui::Button::new("+"), "Add a reaction".into()),
+                };
+                let response = ui.add(button.min_size(vec2(CELL, CELL)).selected(editor.slot == slot)).on_hover_text(&label);
+                widgets::control(ui, &response, egui::Role::Button, &label);
+                if response.clicked() {
+                    editor.slot = slot;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if let Some(picked) = show(
+            ui,
+            &mut ws.pictures,
+            &mut editor.picker,
+            "reaction-hotbar-editor",
+            &ws.custom_emoji,
+            ws.recent_emoji.as_deref().unwrap_or_default(),
+            false,
+        ) {
+            editor.choose(picked.key);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(editor.slot < editor.keys.len(), egui::Button::new("Remove")).clicked() {
+                editor.keys.remove(editor.slot);
+            }
+            if ui.button("Reset").on_hover_text("Restore default reactions").clicked() {
+                editor.keys = emoji::default_reactions();
+                editor.slot = 0;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save = ui.button("Done").clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (save, cancel)
+            })
+            .inner
+        })
+        .inner
+    });
+    let (save, cancel) = response.inner;
+    if save {
+        ws.reaction_hotbar = std::mem::take(&mut editor.keys);
+    }
+    if save || cancel || response.should_close() {
+        ws.reaction_editor = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choosing_a_reaction_can_swap_replace_or_append() {
+        let mut editor = ReactionEditor::new(vec!["like".into(), "heart".into()]);
+        editor.choose("fire".into());
+        assert_eq!(editor.keys, ["like", "heart", "fire"]);
+        editor.slot = 0;
+        editor.choose("fire".into());
+        assert_eq!(editor.keys, ["fire", "heart", "like"]);
+        editor.choose("star".into());
+        assert_eq!(editor.keys, ["star", "heart", "like"]);
+    }
 }

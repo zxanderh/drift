@@ -252,6 +252,8 @@ pub struct Workspace {
     pub seen_down_to: Option<(String, String)>,
     /// The composer's emoji picker (its search).
     pub emoji_picker: crate::ui::views::emoji_picker::Picker,
+    pub reaction_hotbar: Vec<String>,
+    pub reaction_editor: Option<super::views::emoji_picker::ReactionEditor>,
     /// While Activity is shown: up to which item each feed had been read when it was
     /// opened (newer ones stay marked new while it's looked at, though they're read by then).
     pub activity_new_after: Option<HashMap<String, i64>>,
@@ -551,6 +553,8 @@ impl Workspace {
             seen_down_to: None,
             scrolled_at: (0.0, None),
             emoji_picker: Default::default(),
+            reaction_hotbar: crate::model::emoji::default_reactions(),
+            reaction_editor: None,
             scroll_to: None,
             activity_new_after: None,
             switcher: None,

@@ -284,6 +284,8 @@ pub struct Prefs {
     pub hidden: Vec<(String, i64)>,
     /// Emoji picked lately (their keys), the latest first.
     pub recent_emoji: Vec<String>,
+    /// Quick reaction keys in the order they appear on a message.
+    pub reaction_hotbar: Vec<String>,
     /// Check for new versions now and then, and download them to install on restart.
     pub auto_update: bool,
     pub options: Options,
@@ -344,6 +346,15 @@ impl Prefs {
             recent_emoji: get("recent_emoji")
                 .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
                 .unwrap_or_default(),
+            reaction_hotbar: saved.get("reaction_hotbar").map_or_else(crate::model::emoji::default_reactions, |v| {
+                let mut seen = std::collections::HashSet::new();
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty() && seen.insert(*key))
+                    .take(crate::model::emoji::DEFAULT_REACTIONS.len())
+                    .map(str::to_string)
+                    .collect()
+            }),
             hidden: get("hidden")
                 .map(|v| {
                     v.split(',')
@@ -393,7 +404,7 @@ impl Prefs {
         }
     }
 
-    fn values(&self) -> [(&'static str, String); 27] {
+    fn values(&self) -> [(&'static str, String); 28] {
         let flag = |on: bool| if on { "true" } else { "false" }.to_string();
         let o = &self.options;
         let hidden_tabs: Vec<&str> = [(o.activity_tab, "activity"), (o.teams_tab, "teams"), (o.calendar_tab, "calendar")]
@@ -430,6 +441,7 @@ impl Prefs {
             ("list_width", self.list_width.map_or(String::new(), |w| w.to_string())),
             ("muted", self.muted.join(",")),
             ("notifications", if self.notifications { "true" } else { "false" }.into()),
+            ("reaction_hotbar", self.reaction_hotbar.join(",")),
             ("recent_emoji", self.recent_emoji.join(",")),
             ("requests_seen", if self.requests_seen > 0 { self.requests_seen.to_string() } else { String::new() }),
             ("sidebar", if self.sidebar == Sidebar::Full { String::new() } else { self.sidebar.key().into() }),
@@ -460,7 +472,7 @@ fn merge(text: &str, changes: &[(&str, String)]) -> String {
 mod tests {
     use super::*;
 
-    const SAVED: &str = "accent=teal\nauto_update=false\nchannel_posts=false\ncompact=true\nconversation=19:abc@thread.v2\ndark_theme=slate\nemoticons=false\nfolded=meetings,team:19:t@thread.tacv2\nfollowing=19:prs@thread.tacv2\nhidden=19:old@thread.v2|1793000000000\nhidden_tabs=teams,calendar\nlight_theme=cool\nlist_previews=false\nlist_width=360\nmarkdown_hints=false\nmuted=19:x@thread.v2,19:y\nnotification_sound=false\nnotification_text=false\nnotifications=false\npaused_until=1793000000000\nrecent_emoji=yes,wave;0-weu-d1-abc\nrequests_seen=1793000000000\nsend_with=cmd-enter\nsidebar=rail\ntabs=19:abc@thread.v2,19:x@thread.v2\ntext_size=110\ntheme=light\n";
+    const SAVED: &str = "accent=teal\nauto_update=false\nchannel_posts=false\ncompact=true\nconversation=19:abc@thread.v2\ndark_theme=slate\nemoticons=false\nfolded=meetings,team:19:t@thread.tacv2\nfollowing=19:prs@thread.tacv2\nhidden=19:old@thread.v2|1793000000000\nhidden_tabs=teams,calendar\nlight_theme=cool\nlist_previews=false\nlist_width=360\nmarkdown_hints=false\nmuted=19:x@thread.v2,19:y\nnotification_sound=false\nnotification_text=false\nnotifications=false\npaused_until=1793000000000\nreaction_hotbar=fire,heart\nrecent_emoji=yes,wave;0-weu-d1-abc\nrequests_seen=1793000000000\nsend_with=cmd-enter\nsidebar=rail\ntabs=19:abc@thread.v2,19:x@thread.v2\ntext_size=110\ntheme=light\n";
 
     #[test]
     fn reads_a_saved_file() {
@@ -517,5 +529,14 @@ mod tests {
     #[test]
     fn keeps_keys_it_does_not_know() {
         assert_eq!(merge("future=1\ntheme=dark\n", &[("theme", "light".into())]), "future=1\ntheme=light\n");
+    }
+
+    #[test]
+    fn reaction_hotbar_keeps_order_and_allows_an_empty_bar() {
+        let saved = Prefs::parse("reaction_hotbar=fire,heart,fire, yes,clap,star,praying,laugh\n");
+        assert_eq!(saved.reaction_hotbar, ["fire", "heart", "yes", "clap", "star", "praying"]);
+        assert_eq!(Prefs::parse(&merge("", &saved.values())).reaction_hotbar, saved.reaction_hotbar);
+        assert!(Prefs::parse("reaction_hotbar=\n").reaction_hotbar.is_empty());
+        assert_eq!(Prefs::parse("").reaction_hotbar, crate::model::emoji::default_reactions());
     }
 }

@@ -378,6 +378,7 @@ impl eframe::App for App {
                 workspace.notifications = self.prefs.notifications;
                 workspace.options = self.prefs.options;
                 workspace.paused_until = self.prefs.paused_until;
+                workspace.reaction_hotbar.clone_from(&self.prefs.reaction_hotbar);
                 if workspace.muted_here.is_none() {
                     workspace.muted_here = Some(self.prefs.muted.iter().cloned().collect());
                 }
@@ -483,6 +484,9 @@ impl eframe::App for App {
                 if workspace.recent_emoji != recent_before {
                     let recent = workspace.recent_emoji.clone().unwrap_or_default();
                     self.prefs.update(|p| p.recent_emoji = recent);
+                }
+                if workspace.reaction_hotbar != self.prefs.reaction_hotbar {
+                    self.prefs.update(|p| p.reaction_hotbar.clone_from(&workspace.reaction_hotbar));
                 }
                 // Drafts saved a second after they change at most, and at quitting.
                 if self.keep_drafts {

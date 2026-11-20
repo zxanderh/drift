@@ -2,6 +2,13 @@
 //! offers them, sent messages carry them as Teams emoji, and the same characters in
 //! received text are shown as their pictures.
 
+pub const DEFAULT_REACTIONS: [(&str, &str); 6] =
+    [("like", "👍"), ("heart", "❤"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("praying", "🙏")];
+
+pub fn default_reactions() -> Vec<String> {
+    DEFAULT_REACTIONS.iter().map(|(key, _)| (*key).to_string()).collect()
+}
+
 /// Key and character, in the picker's order.
 pub const PICKER: [(&str, &str); 40] = [
     ("smile", "🙂"),

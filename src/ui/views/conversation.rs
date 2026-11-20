@@ -27,9 +27,6 @@ const BANNER: f32 = 44.0;
 const CHIPS: f32 = 52.0;
 /// How wide a waiting file's name gets before it's cut.
 const CHIP_NAME: f32 = 260.0;
-/// The reactions offered on right-click.
-const QUICK_REACTIONS: [(&str, &str); 6] =
-    [("like", "👍"), ("heart", "❤"), ("laugh", "😆"), ("surprised", "😮"), ("sad", "😢"), ("praying", "🙏")];
 
 /// What a click on a message asks for.
 pub enum Action {
@@ -38,6 +35,7 @@ pub enum Action {
         message: String,
         key: String,
     },
+    CustomizeReactions,
     Quote(Message),
     Edit(Message),
     Delete(String),
@@ -78,6 +76,7 @@ pub fn apply(ui: &Ui, ws: &mut Workspace, action: Action, reply: bool) {
             ws.used_emoji(&key);
             ws.react(ui.ctx(), &message, &key);
         }
+        Action::CustomizeReactions => ws.reaction_editor = Some(emoji_picker::ReactionEditor::new(ws.reaction_hotbar.clone())),
         Action::Quote(message) => {
             ws.quote(message, reply);
             focus_composer(ui, reply);
@@ -211,6 +210,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace) {
                 top_at: None,
                 custom_emoji: &custom_emoji,
                 recent_emoji: &recent_emoji,
+                reaction_hotbar: &ws.reaction_hotbar,
                 new_after: ws.new_after,
                 new_scrolled: ws.new_scrolled || ws.focus.is_some(),
                 members: &members,
@@ -796,6 +796,7 @@ pub struct View<'a> {
     /// For reacting with any emoji: the organisation's, and those picked lately.
     pub custom_emoji: &'a [crate::model::CustomEmoji],
     pub recent_emoji: &'a [String],
+    pub reaction_hotbar: &'a [String],
     /// The last message read before the conversation was opened (by id): a "New
     /// messages" line goes above the first one after it from someone else.
     pub new_after: Option<i64>,
@@ -988,7 +989,8 @@ fn hover_bar(ui: &mut Ui, pictures: &mut Pictures, m: &Message, mine: bool, thre
     let more_id = more_menu_id(conversation, &m.id);
     let emoji_id = egui::Id::unique(("message-emoji", conversation, &m.id));
     let menu_open = egui::Popup::is_id_open(ui.ctx(), more_id) || egui::Popup::is_id_open(ui.ctx(), emoji_id);
-    let cells = QUICK_REACTIONS.len() + 3;
+    let quick_count = view.reaction_hotbar.len();
+    let cells = quick_count + 3;
     let size = vec2(CELL * cells as f32 + 8.0, CELL + 6.0);
     let x = if mine { bubble.left() + 8.0 } else { (bubble.right() - size.x - 8.0).max(bubble.left() + 8.0) };
     // Inside the list, whatever the bubble's width (a short one of the user's sits at
@@ -1022,27 +1024,21 @@ fn hover_bar(ui: &mut Ui, pictures: &mut Pictures, m: &Message, mine: bool, thre
     ui.painter().rect(bar, CornerRadius::same(10), p.panel, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let mut action = None;
     let cell = |i: usize| Rect::from_min_size(pos2(bar.left() + 4.0 + CELL * i as f32, bar.top() + 3.0), vec2(CELL, CELL));
-    for (i, (key, emoji)) in QUICK_REACTIONS.iter().enumerate() {
+    for (i, key) in view.reaction_hotbar.iter().enumerate() {
         let rect = cell(i);
-        let response = ui.interact(rect, ui.scope_id().with(("react", &m.id, i)), Sense::click()).on_hover_text(*key);
-        widgets::control(ui, &response, egui::Role::Button, &format!("React with {key}"));
+        let item = emoji_picker::Item::reaction(key, view.custom_emoji);
+        let response = ui.interact(rect, ui.scope_id().with(("react", &m.id, i)), Sense::click()).on_hover_text(item.name);
+        widgets::control(ui, &response, egui::Role::Button, &format!("React with {}", item.name));
         if response.hovered() {
             ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(8), p.hover);
         }
-        match pictures.get(&Picture::Emoji(key.to_string())) {
-            Some(texture) => {
-                egui::Image::new((texture, vec2(20.0, 20.0))).paint_at(ui, Rect::from_center_size(rect.center(), vec2(20.0, 20.0)));
-            }
-            None => {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *emoji, egui::FontId::proportional(16.0), p.text);
-            }
-        }
+        item.paint(ui, pictures, rect.center(), 20.0);
         if response.clicked() {
             action = Some(Action::React { message: m.id.clone(), key: key.to_string() });
         }
     }
     // Any other emoji, from the whole set.
-    let rect = cell(QUICK_REACTIONS.len());
+    let rect = cell(quick_count);
     let others = ui.interact(rect, ui.scope_id().with(("emoji", &m.id)), Sense::click()).on_hover_text("More reactions");
     widgets::control(ui, &others, egui::Role::Button, "More reactions");
     if others.hovered() || egui::Popup::is_id_open(ui.ctx(), emoji_id) {
@@ -1052,7 +1048,7 @@ fn hover_bar(ui: &mut Ui, pictures: &mut Pictures, m: &Message, mine: bool, thre
     egui::Popup::menu(&others).id(emoji_id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let state = egui::Id::unique(("message-emoji-query", &m.id));
         let mut picker = ui.ctx().data_mut(|d| d.get_temp::<emoji_picker::Picker>(state)).unwrap_or_default();
-        let picked = emoji_picker::show(ui, pictures, &mut picker, &m.id, view.custom_emoji, view.recent_emoji);
+        let picked = emoji_picker::show(ui, pictures, &mut picker, &m.id, view.custom_emoji, view.recent_emoji, true);
         ui.ctx().data_mut(|d| d.insert_temp(state, picker));
         if let Some(e) = picked {
             action = Some(Action::React { message: m.id.clone(), key: e.key.to_string() });
@@ -1061,7 +1057,7 @@ fn hover_bar(ui: &mut Ui, pictures: &mut Pictures, m: &Message, mine: bool, thre
         }
     });
     // Quote: reply with this message quoted.
-    let rect = cell(QUICK_REACTIONS.len() + 1);
+    let rect = cell(quick_count + 1);
     let quote = ui.interact(rect, ui.scope_id().with(("quote", &m.id)), Sense::click()).on_hover_text("Reply with quote");
     widgets::control(ui, &quote, egui::Role::Button, "Reply with quote");
     if quote.hovered() {
@@ -1072,7 +1068,7 @@ fn hover_bar(ui: &mut Ui, pictures: &mut Pictures, m: &Message, mine: bool, thre
         action = Some(Action::Quote(m.clone()));
     }
     // More: the rest of the message's menu.
-    let rect = cell(QUICK_REACTIONS.len() + 2);
+    let rect = cell(quick_count + 2);
     let more = ui.interact(rect, ui.scope_id().with(("more", &m.id)), Sense::click()).on_hover_text("More actions");
     widgets::control(ui, &more, egui::Role::Button, "More actions");
     if more.hovered() || menu_open {
@@ -1178,6 +1174,10 @@ fn message_menu(ui: &mut Ui, m: &Message, mine: bool, thread: bool, view: &View,
     }
     if !mine && ui.button("Mark as unread from here").clicked() {
         *action = Some(Action::UnreadFrom(m.id.clone()));
+        ui.close();
+    }
+    if ui.button("Customize reaction hotbar…").clicked() {
+        *action = Some(Action::CustomizeReactions);
         ui.close();
     }
     // Who has read it (the user's own, in a chat).
@@ -1382,22 +1382,22 @@ pub fn bubble(
     }
     response.context_menu(|ui| {
         ui.set_min_width(220.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (key, emoji) in QUICK_REACTIONS {
-                let button = match pictures.get(&Picture::Emoji(key.to_string())) {
-                    Some(texture) => {
-                        egui::Button::image(egui::Image::new((texture, vec2(24.0, 24.0)))).frame(false).min_size(vec2(34.0, 34.0))
+        if !view.reaction_hotbar.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for key in view.reaction_hotbar {
+                    let item = emoji_picker::Item::reaction(key, view.custom_emoji);
+                    let button = item.button(pictures, 24.0).frame(false).min_size(vec2(34.0, 34.0));
+                    let response = ui.add(button).on_hover_text(item.name);
+                    widgets::control(ui, &response, egui::Role::Button, &format!("React with {}", item.name));
+                    if response.clicked() {
+                        action = Some(Action::React { message: m.id.clone(), key: key.clone() });
+                        ui.close();
                     }
-                    None => egui::Button::new(RichText::new(emoji).size(18.0)).frame(false).min_size(vec2(34.0, 34.0)),
-                };
-                if ui.add(button).on_hover_text(key).clicked() {
-                    action = Some(Action::React { message: m.id.clone(), key: key.to_string() });
-                    ui.close();
                 }
-            }
-        });
-        ui.separator();
+            });
+            ui.separator();
+        }
         message_menu(ui, m, mine, thread.is_some(), view, &mut action);
     });
     // Over a message: a bar on its top edge with quick reactions, quote and more.
@@ -1987,7 +1987,7 @@ pub fn composer(ui: &mut Ui, ws: &mut Workspace, rect: Rect, hint: &str, reply: 
     picker.show(|ui| {
         let recent = ws.recent_emoji.clone().unwrap_or_default();
         let salt = if reply { "reply" } else { "composer" };
-        if let Some(e) = emoji_picker::show(ui, &mut ws.pictures, &mut ws.emoji_picker, salt, &ws.custom_emoji, &recent) {
+        if let Some(e) = emoji_picker::show(ui, &mut ws.pictures, &mut ws.emoji_picker, salt, &ws.custom_emoji, &recent, true) {
             emoji = Some(e);
             ws.emoji_picker.query.clear();
             ui.close();
