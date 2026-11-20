@@ -1,4 +1,4 @@
-//! Local regex rules for the displayed copy of a message's styled text.
+//! Local JSON or YAML regex rules for the displayed copy of a message's styled text.
 
 use crate::model::text::{Inline, Span, Tooltip};
 use eframe::egui::{
@@ -62,29 +62,42 @@ fn color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 3]>, D::Error> {
 }
 
 fn load() -> Option<Vec<Rule>> {
-    let Some(path) = crate::settings::dir().map(|dir| dir.join("text-transform.json")) else { return Some(Vec::new()) };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(e) => {
-            log_warn!("text-transform.json: {e}");
-            return None;
+    let Some(dir) = crate::settings::dir() else { return Some(Vec::new()) };
+    load_from(&dir)
+}
+
+fn load_from(dir: &std::path::Path) -> Option<Vec<Rule>> {
+    for (name, yaml) in [("text-transform.json", false), ("text-transform.yaml", true), ("text-transform.yml", true)] {
+        let bytes = match std::fs::read(dir.join(name)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                log_warn!("{name}: {e}");
+                return None;
+            }
+        };
+        let values: Vec<serde_json::Value> = if yaml {
+            serde_saphyr::from_slice(&bytes).map_err(|e| e.to_string())
+        } else {
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
         }
-    };
-    let values: Vec<serde_json::Value> = serde_json::from_slice(&bytes).inspect_err(|e| log_warn!("text-transform.json: {e}")).ok()?;
-    Some(
-        values
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, value)| match serde_json::from_value(value) {
-                Ok(rule) => Some(rule),
-                Err(e) => {
-                    log_warn!("text-transform.json rule {}: {e}", i + 1);
-                    None
-                }
-            })
-            .collect(),
-    )
+        .inspect_err(|e| log_warn!("{name}: {e}"))
+        .ok()?;
+        return Some(
+            values
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, value)| match serde_json::from_value(value) {
+                    Ok(rule) => Some(rule),
+                    Err(e) => {
+                        log_warn!("{name} rule {}: {e}", i + 1);
+                        None
+                    }
+                })
+                .collect(),
+        );
+    }
+    Some(Vec::new())
 }
 
 thread_local! {
@@ -307,5 +320,34 @@ mod tests {
         assert_eq!(&*tooltip.template, "**$id**\n\n${status}");
         assert_eq!(tooltip.context.as_deref(), Some("lookup \"$1\""));
         assert_eq!(tooltip.named, [("id".to_owned(), "DENT-42".to_owned())]);
+    }
+
+    #[test]
+    fn loads_yaml_blocks_and_prefers_existing_json() {
+        let dir = std::env::temp_dir().join(format!("drift-transform-{:016x}", fastrand::u64(..)));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("text-transform.yaml"),
+            r#"
+- pattern: '\b(DENT-[0-9]+)\b'
+  tooltipContext: |-
+    set -e
+    printf '%s' "$1"
+  tooltip:
+    - '**$1**'
+    - 'Status: ${status}'
+"#,
+        )
+        .unwrap();
+        let yaml = load_from(&dir).unwrap();
+        let json_path = dir.join("text-transform.json");
+        std::fs::write(&json_path, "[]").unwrap();
+        let json = load_from(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(json.is_empty());
+        assert!(yaml[0].pattern.is_match("DENT-123"));
+        assert_eq!(yaml[0].tooltip_context.as_deref(), Some("set -e\nprintf '%s' \"$1\""));
+        assert_eq!(yaml[0].tooltip.as_deref(), Some("**$1**\nStatus: ${status}"));
     }
 }

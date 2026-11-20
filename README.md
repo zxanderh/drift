@@ -120,7 +120,9 @@ update* in the top bar; quitting installs it too. Turn it off under your picture
 
 ## Customize displayed message text
 
-Put `text-transform.json` in drift's settings directory. After saving changes,
+Put `text-transform.json`, `text-transform.yaml`, or `text-transform.yml` in
+drift's settings directory. If more than one exists, drift uses the first in
+that order. After saving changes,
 press Ctrl+R (Cmd+R on macOS) to refresh and apply them. On Linux the directory is
 `~/.config/drift/` by default, or `$XDG_CONFIG_HOME/drift/` if set. Use
 `~/Library/Application Support/drift/` on macOS and `%APPDATA%\drift\` on Windows.
@@ -172,6 +174,19 @@ Named captures are available as `DRIFT_CAPTURE_name` and JSON properties as
 `DRIFT_CONTEXT_name` for shell-compatible names. Use `$$` for a literal dollar
 sign in tooltip text. The commands share a five-second timeout and each can
 return up to 64 KiB. Only use commands you trust in this local file.
+
+YAML supports the same keys. Use single quotes for regexes and a `|-` block to
+write the command on multiple lines.
+
+```yaml
+- pattern: '\b(DENT-[0-9]+)\b'
+  tooltipContext: |-
+    set -e
+    printf '%s\n' '{"status":"Open"}'
+  tooltip:
+    - '**$1**'
+    - 'Status: ${status}'
+```
 
 Rules run in file order against the original displayed text. The first rule wins
 where matches overlap. They apply to paragraphs, table cells, and quoted text and
