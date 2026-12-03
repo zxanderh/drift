@@ -5,13 +5,21 @@ use super::http;
 use crate::model::event::{Event, What};
 use crate::model::{
     Author, Availability, Card, Channel, Conversation, CustomEmoji, File, Follow, Kind, Meeting, Message, Person, Picture, Presence,
-    Preview, Profile, Reaction, SearchHit, Source, Status, Team, text, time,
+    Preview, Profile, Reaction, ReadTarget, SearchHit, Source, Status, Team, text, time,
 };
 use serde_json::Value;
 use std::collections::HashMap;
 
 fn str_of<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v[*k].as_str()).filter(|s| !s.is_empty())
+}
+
+fn client_message_id(m: &Value) -> Option<String> {
+    ["clientmessageid", "clientMessageId"].iter().find_map(|key| match &m[*key] {
+        Value::String(id) if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) => Some(id.clone()),
+        Value::Number(id) if id.is_u64() => Some(id.to_string()),
+        _ => None,
+    })
 }
 
 /// Teams and their channels from the aggregator's roster (archived ones left out).
@@ -121,8 +129,12 @@ pub fn conversations(v: &Value) -> Vec<Conversation> {
                 },
             };
             let last = preview(&c["lastMessage"]);
-            let read_up_to = cprops["consumptionhorizon"].as_str().and_then(|h| h.split(';').next()?.parse::<i64>().ok());
-            let last_id = c["lastMessage"]["id"].as_str().and_then(|i| i.parse::<i64>().ok());
+            let mut horizon = cprops["consumptionhorizon"].as_str().unwrap_or_default().split(';');
+            let read_up_to = horizon.next().and_then(|id| id.parse::<i64>().ok());
+            let read_at = horizon.next().and_then(|at| at.parse::<i64>().ok());
+            let newest = &c["lastMessage"];
+            let last_id = newest["id"].as_i64().or_else(|| newest["id"].as_str()?.parse().ok()).filter(|id| *id > 0);
+            let last_message = last_id.map(|id| ReadTarget { id, client_id: client_message_id(newest) });
             let unread = matches!((last_id, read_up_to), (Some(l), Some(r)) if l > r);
             // properties come as strings in this view ("true"/"false").
             let flag = |v: &Value, k: &str| v[k].as_str() == Some("true") || v[k].as_bool() == Some(true);
@@ -136,8 +148,10 @@ pub fn conversations(v: &Value) -> Vec<Conversation> {
                 kind,
                 title: str_of(props, &["topic"]).unwrap_or("").to_string(),
                 last,
+                last_message,
                 unread,
                 read_up_to,
+                read_at,
                 pinned: flag(cprops, "favorite"),
                 muted: cprops["alerts"].as_str().is_some_and(|a| a.eq_ignore_ascii_case("mute")),
                 join_url,
@@ -289,6 +303,7 @@ pub fn message(m: &Value, me: &str) -> Option<Message> {
         );
         return Some(Message {
             id: str_of(m, &["id"])?.to_string(),
+            client_id: client_message_id(m),
             root: None,
             author: by,
             at: str_of(m, &["originalarrivaltime", "composetime"]).and_then(time::parse_iso).unwrap_or(0),
@@ -358,6 +373,7 @@ pub fn message(m: &Value, me: &str) -> Option<Message> {
     });
     Some(Message {
         id,
+        client_id: client_message_id(m),
         root,
         author,
         at,
@@ -872,12 +888,15 @@ mod tests {
     fn classifies_and_tells_unread() {
         let v = json!({"conversations": [
             {"id": "19:x@thread.tacv2", "threadProperties": {"productThreadType": "TeamsStandardChannel", "topic": "PR Reviews"}, "properties": {"consumptionhorizon": "100;100;100", "favorite": "true"}, "lastMessage": {"id": "200", "composetime": "2026-10-30T09:00:00Z"}},
-            {"id": "19:y", "threadProperties": {"productThreadType": "OneToOneChat"}, "properties": {"consumptionhorizon": "300;300;300"}, "lastMessage": {"id": "200"}},
+            {"id": "19:y", "threadProperties": {"productThreadType": "OneToOneChat"}, "properties": {"consumptionhorizon": "300;301;900"}, "lastMessage": {"id": "200", "clientmessageid": "18446744073709551616"}},
             {"id": "19:m", "threadProperties": {"productThreadType": "Meeting", "meetingInfo": "{\"meetingJoinUrl\":\"https://teams/x\"}"}},
             {"id": "48:mentions", "threadProperties": {"productThreadType": "StreamOfMentions"}}]});
         let c = conversations(&v);
         assert_eq!((c[0].kind, c[0].unread, c[0].title.as_str(), c[0].pinned), (Kind::Channel, true, "PR Reviews", true));
         assert_eq!((c[1].kind, c[1].unread), (Kind::Chat, false));
+        assert_eq!((c[1].read_up_to, c[1].read_at), (Some(300), Some(301)));
+        let last = c[1].last_message.as_ref().unwrap();
+        assert_eq!((last.id, last.client_id.as_deref()), (200, Some("18446744073709551616")));
         assert_eq!((c[2].kind, c[2].join_url.as_deref()), (Kind::Meeting, Some("https://teams/x")));
         assert_eq!(c[3].kind, Kind::Feed);
     }
@@ -885,7 +904,7 @@ mod tests {
     #[test]
     fn reads_messages_oldest_first() {
         let v = json!({"messages": [
-            {"id": "3", "messagetype": "RichText/Html", "content": "<p>Approved</p>", "imdisplayname": "Alex", "from": "https://x/v1/users/ME/contacts/8:orgid:me",
+            {"id": "3", "clientmessageid": "9876543210000000000", "messagetype": "RichText/Html", "content": "<p>Approved</p>", "imdisplayname": "Alex", "from": "https://x/v1/users/ME/contacts/8:orgid:me",
              "originalarrivaltime": "2026-10-30T10:30:00.000Z", "conversationLink": "https://x/conversations/19:c@thread.tacv2;messageid=1",
              "properties": {"emotions": "[{\"key\":\"like\",\"users\":[{\"mri\":\"8:orgid:me\"},{\"mri\":\"8:orgid:b\"}]}]", "edittime": "1"}},
             {"id": "2", "messagetype": "ThreadActivity/AddMember", "content": "<addmember/>"},
@@ -894,6 +913,7 @@ mod tests {
              "originalarrivaltime": "2026-10-30T10:05:00.000Z", "conversationLink": "https://x/conversations/19:c@thread.tacv2;messageid=1"}]});
         let m = messages(&v, ME);
         assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["1", "3"]);
+        assert_eq!(m[1].read_target(), Some(ReadTarget { id: 3, client_id: Some("9876543210000000000".into()) }));
         assert_eq!((m[0].root.as_deref(), m[1].root.as_deref()), (None, Some("1")));
         assert_eq!(m[1].author, Author { id: ME.into(), name: "Alex".into() });
         assert!(m[1].edited);

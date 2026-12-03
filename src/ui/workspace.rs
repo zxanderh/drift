@@ -7,8 +7,8 @@ use super::widgets::PictureAction;
 use crate::backend::{Backend, Error, Push};
 use crate::model::markdown::{self, Mention};
 use crate::model::{
-    Availability, Conversation, ConversationId, Directory, Follow, Kind, Meeting, Message, Person, Picture, Presence, Preview, SearchHit,
-    Status, text,
+    Availability, Conversation, ConversationId, Directory, Follow, Kind, Meeting, Message, Person, Picture, Presence, Preview, ReadTarget,
+    SearchHit, Status, text,
 };
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -79,7 +79,7 @@ pub struct Workspace {
     /// None until loaded. Which feed each came from (by id), and each feed's newest item.
     pub activity: Option<Vec<Message>>,
     activity_feed: HashMap<String, String>,
-    activity_newest: HashMap<String, i64>,
+    activity_newest: HashMap<String, ReadTarget>,
     activity_load: Load<Vec<(String, Vec<Message>)>, Error>,
     activity_at: Option<Instant>,
     /// The post whose thread is open beside the conversation.
@@ -216,13 +216,15 @@ pub struct Workspace {
     /// Who's typing where (by conversation: their id and name, and when they last said so).
     typing: HashMap<String, Vec<(String, String, Instant)>>,
     /// The conversation and message last marked read, so it's marked once.
-    marked: Option<(String, String)>,
+    marked: Option<(String, i64)>,
+    read_updates: HashMap<ConversationId, ReadUpdate>,
     /// Show a notification for each new message (the user's setting).
     pub notifications: bool,
     /// How drift behaves, as set in Settings.
     pub options: crate::settings::Options,
     /// Notifications paused until then (Unix ms), from the user's menu.
     pub paused_until: Option<i64>,
+    chat_notifications: crate::notify::ChatNotifications,
     /// The newest message seen in each conversation (notifications are for newer ones).
     seen: HashMap<String, i64>,
     seen_once: bool,
@@ -333,7 +335,58 @@ enum Chore {
     React,
     Pin,
     PinMessage,
-    MarkRead,
+}
+
+#[derive(Clone, Copy)]
+struct ReadPosition {
+    up_to: i64,
+    at: i64,
+}
+
+impl ReadPosition {
+    fn apply(self, conversation: &mut Conversation) {
+        conversation.read_up_to = Some(self.up_to);
+        conversation.read_at = Some(self.at);
+        if let Some(last) = &conversation.last_message {
+            conversation.unread = last.id > self.up_to;
+        }
+    }
+}
+
+/// Keep the last confirmed position across directory loads. A newer request can
+/// be queued while one is in flight, so a write cannot finish out of order.
+#[derive(Default)]
+struct ReadUpdate {
+    confirmed: Option<ReadPosition>,
+    queued: Option<(ReadPosition, ReadTarget)>,
+    writing: Option<(ReadPosition, Load<(), Error>)>,
+}
+
+impl ReadUpdate {
+    fn position(&self) -> Option<ReadPosition> {
+        self.queued
+            .as_ref()
+            .map(|(position, _)| *position)
+            .or_else(|| self.writing.as_ref().map(|(position, _)| *position))
+            .or(self.confirmed)
+    }
+
+    fn observe(&mut self, conversation: &Conversation) {
+        if let Some((up_to, at)) = conversation.read_up_to.zip(conversation.read_at)
+            && self.confirmed.is_none_or(|previous| at > previous.at)
+        {
+            self.confirmed = Some(ReadPosition { up_to, at });
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, backend: &Arc<dyn Backend>, id: &str) {
+        if self.writing.is_none()
+            && let Some((position, target)) = self.queued.take()
+        {
+            let (backend, id) = (backend.clone(), id.to_owned());
+            self.writing = Some((position, Load::start(ctx, move || backend.mark_read(&id, &target, position.at))));
+        }
+    }
 }
 
 /// A message on its way: all of it, to put back in the composer if it fails.
@@ -535,9 +588,11 @@ impl Workspace {
             typing: HashMap::new(),
             typing_sent: None,
             marked: None,
+            read_updates: HashMap::new(),
             notifications: true,
             options: Default::default(),
             paused_until: None,
+            chat_notifications: Default::default(),
             seen: HashMap::new(),
             seen_once: false,
             clicked: std::sync::mpsc::channel(),
@@ -618,6 +673,7 @@ impl Workspace {
                 let now = crate::model::time::now_ms();
                 let shown = Message {
                     id: format!("sending-{now}"),
+                    client_id: None,
                     root: reply.then(|| self.thread.clone()).flatten(),
                     author: crate::model::Author { id: self.me_id.clone(), name: self.me.clone() },
                     at: now,
@@ -848,8 +904,10 @@ impl Workspace {
                         kind: Kind::Chat,
                         title: person.name.clone(),
                         last: None,
+                        last_message: None,
                         unread: false,
                         read_up_to: None,
+                        read_at: None,
                         pinned: false,
                         muted: false,
                         join_url: None,
@@ -1238,7 +1296,8 @@ impl Workspace {
             new.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "),
             if focused { "toast" } else { "system" }
         );
-        // A handful each on its own; more than that as one.
+        // On Linux each tray entry follows its own conversation's read position.
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
         if new.len() > 3 && !focused {
             let tx = self.clicked.0.clone();
             let first = new[0].id.clone();
@@ -1273,7 +1332,12 @@ impl Workspace {
             }
             let body = self.told(body, c.kind == Kind::Channel);
             let (tx, id, ctx) = (self.clicked.0.clone(), c.id.clone(), ctx.clone());
-            crate::notify::show(&last.author, place, &body, move || {
+            let message = c.last_message.as_ref().map(|target| (c.id.as_str(), target.id));
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if message.is_some_and(|(_, id)| c.read_up_to.is_some_and(|read| id <= read)) {
+                continue;
+            }
+            self.chat_notifications.show(message, &last.author, place, &body, move || {
                 let _ = tx.send(id);
                 ctx.request_repaint();
             });
@@ -1522,19 +1586,22 @@ impl Workspace {
         self.chores.push((Chore::Pin, Load::start(ctx, move || backend.pin(&id, pinned).map(|()| false))));
     }
 
-    /// Mark a conversation read (up to now), or unread (from its newest message on).
+    /// Mark a conversation read, or unread from its newest message on.
     pub fn set_read(&mut self, ctx: &egui::Context, id: &str, read: bool) {
-        let Some(c) = self.directory.as_mut().and_then(|d| d.conversations.iter_mut().find(|c| c.id == id)) else { return };
-        c.unread = !read;
-        let up_to = if read { crate::model::time::now_ms() } else { c.last.as_ref().map_or(0, |l| l.at) - 1 };
-        c.read_up_to = Some(up_to);
-        // The open one isn't marked read again until something new comes.
-        if !read && self.open.as_deref() == Some(id) {
-            let last = self.newest_listed().unwrap_or_default();
-            self.marked = Some((id.to_string(), last));
+        let from_list = self.directory.as_ref().and_then(|d| d.conversation(id)).and_then(|c| c.last_message.clone());
+        let in_view = (self.open.as_deref() == Some(id)).then(|| self.newest_listed()).flatten();
+        let Some(last) = from_list.into_iter().chain(in_view.iter().cloned()).max_by_key(|target| (target.id, target.client_id.is_some()))
+        else {
+            return;
+        };
+        if read {
+            self.set_read_position(ctx, id, last);
+        } else {
+            if self.open.as_deref() == Some(id) {
+                self.marked = Some((id.to_owned(), last.id));
+            }
+            self.set_read_position(ctx, id, ReadTarget { id: last.id.saturating_sub(1).max(0), client_id: None });
         }
-        let (backend, id) = (self.backend.clone(), id.to_string());
-        self.chores.push((Chore::MarkRead, Load::start(ctx, move || backend.mark_read(&id, &up_to.to_string()).map(|()| false))));
     }
 
     /// Set the user's status (`None`: by activity again). It shows set right away.
@@ -1568,17 +1635,10 @@ impl Workspace {
 
     /// Mark the open conversation unread from `message` on.
     pub fn unread_from(&mut self, ctx: &egui::Context, message: &str) {
-        let (Some(id), Ok(at)) = (self.open.clone(), message.parse::<i64>()) else { return };
-        if let Some(c) = self.directory.as_mut().and_then(|d| d.conversations.iter_mut().find(|c| c.id == id)) {
-            c.unread = true;
-            c.read_up_to = Some(at - 1);
-        }
+        let (Some(id), Ok(message)) = (self.open.clone(), message.parse::<i64>()) else { return };
         // Not marked read again until something new comes.
-        let last = self.newest_listed().unwrap_or_default();
-        self.marked = Some((id.clone(), last));
-        let backend = self.backend.clone();
-        let up_to = (at - 1).to_string();
-        self.chores.push((Chore::MarkRead, Load::start(ctx, move || backend.mark_read(&id, &up_to).map(|()| false))));
+        self.marked = self.newest_listed().map(|target| (id.clone(), target.id));
+        self.set_read_position(ctx, &id, ReadTarget { id: message.saturating_sub(1).max(0), client_id: None });
     }
 
     /// Whether a conversation is hidden: hidden in drift, and nothing newer since.
@@ -1628,10 +1688,10 @@ impl Workspace {
         self.following.as_ref().is_some_and(|f| f.contains(id))
     }
 
-    /// The id of the open conversation's newest message Teams has (one still on its
+    /// The read target for the open conversation's newest message Teams has (one still on its
     /// way has only a made-up id, which Teams can't be told was read).
-    fn newest_listed(&self) -> Option<String> {
-        self.messages.as_ref()?.iter().rev().find(|m| !m.sending && m.id.parse::<i64>().is_ok()).map(|m| m.id.clone())
+    fn newest_listed(&self) -> Option<ReadTarget> {
+        self.messages.as_ref()?.iter().rev().find_map(Message::read_target)
     }
 
     /// Mark the open conversation read up to its newest message, once per message;
@@ -1641,15 +1701,84 @@ impl Workspace {
         if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             return;
         }
-        let (Some(open), Some(last)) = (self.open.clone(), self.newest_listed()) else {
-            return;
-        };
-        if self.marked.as_ref() == Some(&(open.clone(), last.clone())) {
+        let (Some(open), Some(target)) = (self.open.clone(), self.newest_listed()) else { return };
+        let Some(directory) = self.directory.as_ref() else { return };
+        if self.marked.as_ref().is_some_and(|(id, last)| *id == open && target.id <= *last)
+            || directory.conversation(&open).and_then(|c| c.read_up_to).is_some_and(|read| read >= target.id)
+        {
             return;
         }
-        self.marked = Some((open.clone(), last.clone()));
-        let backend = self.backend.clone();
-        self.chores.push((Chore::MarkRead, Load::start(ctx, move || backend.mark_read(&open, &last).map(|()| false))));
+        self.marked = Some((open.clone(), target.id));
+        self.set_read_position(ctx, &open, target);
+    }
+
+    fn set_read_position(&mut self, ctx: &egui::Context, id: &str, target: ReadTarget) {
+        let conversation = self.directory.as_mut().and_then(|d| d.conversations.iter_mut().find(|c| c.id == id));
+        let update = self.read_updates.entry(id.to_owned()).or_insert_with(|| {
+            let mut update = ReadUpdate::default();
+            if let Some(c) = conversation.as_deref() {
+                update.observe(c);
+            }
+            update
+        });
+        let now = crate::model::time::now_ms();
+        let at = update.position().map_or(now, |previous| now.max(previous.at.saturating_add(1)));
+        let position = ReadPosition { up_to: target.id, at };
+        if let Some(c) = conversation {
+            position.apply(c);
+        }
+        self.chat_notifications.read_up_to(id, position.up_to);
+        update.queued = Some((position, target));
+        update.start(ctx, &self.backend, id);
+    }
+
+    fn collect_read_updates(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        for (id, update) in &mut self.read_updates {
+            let Some((position, load)) = &mut update.writing else { continue };
+            let result = match load.take() {
+                Some(result) => result,
+                None if load.is_running() => continue,
+                None => Err(Error::Network("Read update stopped".into())),
+            };
+            let position = *position;
+            update.writing = None;
+            match result {
+                Ok(()) if update.confirmed.is_none_or(|confirmed| position.at >= confirmed.at) => {
+                    update.confirmed = Some(position);
+                }
+                Ok(()) => {}
+                Err(Error::SignedOut) => return Some(Outcome::SignedOut),
+                Err(e) => {
+                    log_warn!("MarkRead: {e}");
+                    if self.marked.as_ref().is_some_and(|(marked, last)| marked == id && *last == position.up_to) {
+                        self.marked = None;
+                        self.messages_at = None;
+                    }
+                }
+            }
+            self.directory_at = None;
+            if let Some(position) = update.position()
+                && let Some(c) = self.directory.as_mut().and_then(|d| d.conversations.iter_mut().find(|c| c.id == *id))
+            {
+                position.apply(c);
+            }
+            update.start(ctx, &self.backend, id);
+        }
+        None
+    }
+
+    fn reconcile_read_positions(&mut self, directory: &mut Directory) {
+        for c in &mut directory.conversations {
+            if let Some(update) = self.read_updates.get_mut(&c.id) {
+                update.observe(c);
+                if let Some(position) = update.position() {
+                    position.apply(c);
+                }
+            }
+            if let Some(up_to) = c.read_up_to {
+                self.chat_notifications.read_up_to(&c.id, up_to);
+            }
+        }
     }
 
     /// Collect finished loads and start the ones that are due.
@@ -1735,10 +1864,8 @@ impl Workspace {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        let unread = self.directory.as_ref().map_or(0, |d| self.badge_count(d));
-        if self.badge != Some(unread) {
-            self.badge = Some(unread);
-            crate::notify::badge(unread);
+        if let Some(outcome) = self.collect_read_updates(ctx) {
+            return Some(outcome);
         }
         let mut refetch = false;
         let mut failed = Vec::new();
@@ -1780,8 +1907,6 @@ impl Workspace {
             // What's on screen goes back to what the service has.
             refetch = true;
             match chore {
-                // Asked again with the next messages.
-                Chore::MarkRead => self.marked = None,
                 Chore::Delete => self.error = Some(format!("Couldn't delete the message. {e}")),
                 Chore::Forward => self.error = Some(format!("Couldn't forward the message. {e}")),
                 Chore::React => self.error = Some(format!("Couldn't add the reaction. {e}")),
@@ -1801,6 +1926,7 @@ impl Workspace {
         if let Some(result) = self.directory_load.take() {
             match result {
                 Ok((mut directory, me, me_id)) => {
+                    self.reconcile_read_positions(&mut directory);
                     // Muted in drift counts as muted.
                     for c in &mut directory.conversations {
                         c.muted |= self.muted_here.as_ref().is_some_and(|m| m.contains(&c.id));
@@ -2093,6 +2219,11 @@ impl Workspace {
             self.activity_load =
                 Load::start(ctx, move || feeds.into_iter().map(|feed| backend.messages(&feed).map(|items| (feed, items))).collect());
         }
+        let unread = self.directory.as_ref().map_or(0, |d| self.badge_count(d));
+        if self.badge != Some(unread) {
+            self.badge = Some(unread);
+            crate::notify::badge(unread);
+        }
         // Wake up for the next refresh even when nothing moves.
         ctx.request_repaint_after(MESSAGES_FRONT_EVERY);
         None
@@ -2168,7 +2299,8 @@ impl Workspace {
                 Some(old) => {
                     // Reactions aren't in a push the same way; keep what's known.
                     let reactions = std::mem::take(&mut old.reactions);
-                    *old = Message { reactions, ..message.clone() };
+                    let client_id = message.client_id.clone().or_else(|| old.client_id.take());
+                    *old = Message { reactions, client_id, ..message.clone() };
                 }
                 None => {
                     let key = |m: &Message| (m.at, m.id.parse::<i64>().unwrap_or(0));
@@ -2350,6 +2482,7 @@ impl Workspace {
             self.forward.clear();
         }
         self.open = Some(id.to_string());
+        self.marked = None;
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(30);
@@ -2389,12 +2522,10 @@ impl Workspace {
     /// opening); it's read from then on.
     fn check_new(&mut self) {
         let Some(id) = self.open.clone() else { return };
-        let Some(c) = self.directory.as_mut().and_then(|d| d.conversations.iter_mut().find(|c| c.id == id)) else { return };
+        let Some(c) = self.directory.as_ref().and_then(|d| d.conversation(&id)) else { return };
         if !self.new_checked {
             self.new_checked = true;
             self.new_after = c.read_up_to.filter(|_| c.unread);
-            // Read here; Teams itself still counts it until it's read there.
-            c.unread = false;
         }
     }
 
@@ -2408,8 +2539,8 @@ impl Workspace {
         let mut items = Vec::new();
         let mut new = Vec::new();
         for (feed, messages) in feeds {
-            let seen = before.as_ref().map(|b| b.get(&feed).copied().unwrap_or(0));
-            if let Some(newest) = messages.iter().filter_map(|m| m.id.parse::<i64>().ok()).max() {
+            let seen = before.as_ref().map(|b| b.get(&feed).map_or(0, |target| target.id));
+            if let Some(newest) = messages.iter().filter_map(Message::read_target).max_by_key(|target| target.id) {
                 self.activity_newest.insert(feed.clone(), newest);
             }
             for m in messages {
@@ -2510,17 +2641,15 @@ impl Workspace {
             let then = self.activity_newest.keys().filter_map(|f| Some((f.clone(), self.feed_read_up_to(f)?))).collect();
             self.activity_new_after = Some(then);
         }
-        let Some(directory) = self.directory.as_mut() else { return };
-        for (id, newest) in &self.activity_newest {
-            let Some(feed) = directory.conversations.iter_mut().find(|c| &c.id == id) else { continue };
-            if feed.read_up_to.is_some_and(|read| read >= *newest) {
-                continue;
-            }
-            // Read here at once; the service hears of it in the background.
-            feed.read_up_to = Some(*newest);
-            feed.unread = false;
-            let (backend, id, message) = (self.backend.clone(), id.clone(), newest.to_string());
-            self.chores.push((Chore::MarkRead, Load::start(ctx, move || backend.mark_read(&id, &message).map(|()| false))));
+        let Some(directory) = self.directory.as_ref() else { return };
+        let feeds: Vec<_> = self
+            .activity_newest
+            .iter()
+            .filter(|(id, newest)| directory.conversation(id).is_some_and(|feed| feed.read_up_to.is_none_or(|read| read < newest.id)))
+            .map(|(id, newest)| (id.clone(), newest.clone()))
+            .collect();
+        for (id, newest) in feeds {
+            self.set_read_position(ctx, &id, newest);
         }
     }
 
@@ -2878,6 +3007,7 @@ mod tests {
     #[test]
     fn what_comes_in_while_elsewhere_stays_unread() {
         let mut ws = workspace("19:maya");
+        ws.directory = Some(crate::demo::Demo.directory().unwrap());
         let in_front = |focused: bool| {
             let ctx = egui::Context::default();
             let mut raw = egui::RawInput::default();
@@ -2889,6 +3019,70 @@ mod tests {
         assert!(ws.marked.is_none());
         ws.mark_read(&in_front(true));
         assert!(ws.marked.as_ref().is_some_and(|(c, _)| c == "19:maya"));
+    }
+
+    #[test]
+    fn a_stale_directory_cannot_undo_a_read_or_hide_a_new_message() {
+        let id = "19:maya";
+        let mut ws = workspace(id);
+        let mut stale = crate::demo::Demo.directory().unwrap();
+        stale.conversations.retain(|c| c.id == id);
+        stale.conversations[0].read_at = Some(100);
+        ws.directory = Some(stale.clone());
+        ws.check_new();
+        assert_eq!(ws.new_after, Some(3002));
+        assert_eq!(ws.badge_count(ws.directory.as_ref().unwrap()), 1);
+
+        let messages = ws.messages.as_mut().unwrap();
+        let last = messages.last().unwrap().clone();
+        let last_id = last.id.parse::<i64>().unwrap();
+        messages.push(Message { id: "9000".into(), sending: true, ..last.clone() });
+        messages.push(Message { id: "sending-123".into(), sending: false, ..last });
+
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        ws.mark_read(&ctx);
+        let (position, load) = ws.read_updates.get_mut(id).unwrap().writing.as_mut().unwrap();
+        assert_eq!(position.up_to, last_id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        *load = Load::Running(rx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((stale.clone(), ws.me.clone(), ws.me_id.clone()))).unwrap();
+        ws.directory_load = Load::Running(rx);
+        ws.notifications = false;
+        ws.tick(&ctx);
+        assert_eq!(ws.badge_count(ws.directory.as_ref().unwrap()), 0);
+        assert_eq!(ws.directory.as_ref().unwrap().conversations[0].read_up_to, Some(last_id));
+
+        let mut newer = stale;
+        newer.conversations[0].last_message.as_mut().unwrap().id = last_id + 1;
+        ws.reconcile_read_positions(&mut newer);
+        assert_eq!(ws.badge_count(&newer), 1);
+    }
+
+    #[test]
+    fn a_queued_mark_unread_wins_over_a_read_already_in_flight() {
+        let id = "19:maya";
+        let mut ws = workspace(id);
+        ws.directory = Some(crate::demo::Demo.directory().unwrap());
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        ws.mark_read(&ctx);
+        let mut stale_read = ws.directory.clone().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        ws.read_updates.get_mut(id).unwrap().writing.as_mut().unwrap().1 = Load::Running(rx);
+
+        ws.unread_from(&ctx, "3007");
+        let update = &ws.read_updates[id];
+        assert_eq!(update.writing.as_ref().unwrap().0.up_to, 3010);
+        assert_eq!(update.queued.as_ref().unwrap().0.up_to, 3006);
+        tx.send(Ok(())).unwrap();
+        assert!(ws.collect_read_updates(&ctx).is_none());
+        ws.reconcile_read_positions(&mut stale_read);
+        let c = stale_read.conversation(id).unwrap();
+        assert!(c.unread);
+        assert_eq!(c.read_up_to, Some(3006));
     }
 
     #[test]
@@ -2985,6 +3179,11 @@ mod tests {
         assert!(ws.activity_is_new(&items[1]), "still marked while Activity is shown");
         let d = ws.directory.as_ref().unwrap();
         assert_eq!(d.conversation("48:notifications").unwrap().read_up_to, Some(4102));
+
+        let mut stale = crate::demo::Demo.directory().unwrap();
+        ws.reconcile_read_positions(&mut stale);
+        ws.directory = Some(stale);
+        assert_eq!(ws.activity_unread(), 0);
     }
 
     #[test]

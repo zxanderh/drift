@@ -1088,11 +1088,13 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
+ "async-channel",
  "block2 0.6.2",
  "dbus-secret-service-keyring-store",
  "eframe",
  "fastrand",
  "flate2",
+ "futures-lite",
  "gif",
  "keyring-core",
  "libc",

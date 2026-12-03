@@ -15,8 +15,8 @@ mod trouter;
 use crate::backend::{Backend, Error, FilePlace, Push, Result};
 use crate::model::markdown::Outgoing;
 use crate::model::{
-    Availability, Conversation, ConversationId, CustomEmoji, Directory, Kind, Meeting, Message, Person, Picture, Presence, SearchHit,
-    Status, Upload, time,
+    Availability, Conversation, ConversationId, CustomEmoji, Directory, Kind, Meeting, Message, Person, Picture, Presence, ReadTarget,
+    SearchHit, Status, Upload, time,
 };
 use auth::{CHAT_AGGREGATOR, GRAPH, PRESENCE, SEARCH, SPACES, Session};
 use http::{Body, Method};
@@ -692,15 +692,17 @@ impl Backend for Teams {
         }
 
         // Channels' fresh state (newest message, unread, pinned in drift) from the chat service, by id.
-        let channel_state: std::collections::HashMap<String, (Option<crate::model::Preview>, bool, bool)> = listed
-            .iter()
-            .filter(|c| c.kind == Kind::Channel || channel_ids.contains(c.id.as_str()))
-            .map(|c| (c.id.clone(), (c.last.clone(), c.unread, c.pinned)))
-            .collect();
-
+        let mut channel_state = HashMap::new();
         let mut conversations: Vec<Conversation> = listed
             .into_iter()
-            .filter(|c| matches!(c.kind, Kind::Chat | Kind::Meeting | Kind::Feed) && !channel_ids.contains(c.id.as_str()))
+            .filter_map(|c| {
+                if c.kind == Kind::Channel || channel_ids.contains(c.id.as_str()) {
+                    channel_state.insert(c.id.clone(), c);
+                    None
+                } else {
+                    matches!(c.kind, Kind::Chat | Kind::Meeting | Kind::Feed).then_some(c)
+                }
+            })
             .map(|mut c| {
                 let roster = roster_chats.get(&c.id);
                 let members: &[String] = roster.map(|r| r.members.as_slice()).unwrap_or(&[]);
@@ -735,15 +737,17 @@ impl Backend for Teams {
         // never opened (the chat service doesn't list those), whatever happens there.
         for team in &teams {
             for channel in &team.channels {
-                let (last, unread, favorite) = channel_state.get(&channel.id).cloned().unwrap_or((channel.last.clone(), false, false));
+                let state = channel_state.remove(&channel.id);
                 conversations.push(Conversation {
                     id: channel.id.clone(),
                     kind: Kind::Channel,
                     title: channel.name.clone(),
-                    last: last.or_else(|| channel.last.clone()),
-                    unread,
-                    read_up_to: None,
-                    pinned: channel.pinned || favorite,
+                    last: state.as_ref().and_then(|c| c.last.clone()).or_else(|| channel.last.clone()),
+                    last_message: state.as_ref().and_then(|c| c.last_message.clone()),
+                    unread: state.as_ref().is_some_and(|c| c.unread),
+                    read_up_to: state.as_ref().and_then(|c| c.read_up_to),
+                    read_at: state.as_ref().and_then(|c| c.read_at),
+                    pinned: channel.pinned || state.is_some_and(|c| c.pinned),
                     muted: channel.muted,
                     join_url: None,
                     picture: None,
@@ -770,8 +774,10 @@ impl Backend for Teams {
                 kind: Kind::Chat,
                 title: notes,
                 last: None,
+                last_message: None,
                 unread: false,
                 read_up_to: None,
+                read_at: None,
                 pinned: false,
                 muted: false,
                 join_url: None,
@@ -860,10 +866,11 @@ impl Backend for Teams {
         self.chat_write(method, &path, &body)
     }
 
-    fn mark_read(&self, conversation: &str, message: &str) -> Result<()> {
+    fn mark_read(&self, conversation: &str, target: &ReadTarget, at: i64) -> Result<()> {
         let path = format!("/v1/users/ME/conversations/{}/properties?name=consumptionhorizon", http::encode(conversation));
-        let now = crate::model::time::now_ms();
-        self.chat_write(Method::Put, &path, &serde_json::json!({"consumptionhorizon": format!("{message};{now};{message}")}))
+        // A boundary between messages (Mark unread) has no client message ID.
+        let client_id = target.client_id.as_deref().unwrap_or("0");
+        self.chat_write(Method::Put, &path, &serde_json::json!({"consumptionhorizon": format!("{};{at};{client_id}", target.id)}))
     }
 
     fn read_by(&self, conversation: &str) -> Result<Vec<(String, i64)>> {
@@ -1513,8 +1520,10 @@ mod tests {
             kind: Kind::Chat,
             title: String::new(),
             last: Some(Preview { author: "Lea".into(), author_id: String::new(), text: "hi".into(), at: 1, reply: false, event: None }),
+            last_message: None,
             unread: false,
             read_up_to: None,
+            read_at: None,
             pinned: false,
             muted: false,
             join_url: None,

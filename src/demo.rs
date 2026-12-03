@@ -6,7 +6,7 @@ use crate::model::markdown::Outgoing;
 use crate::model::text::{self, Block};
 use crate::model::{
     Author, Availability, Card, Channel, Conversation, Directory, Follow, Kind, Meeting, Message, Picture, Presence, Preview, Reaction,
-    SearchHit, Source, Status, Team, time,
+    ReadTarget, SearchHit, Source, Status, Team, time,
 };
 
 pub struct Demo;
@@ -53,8 +53,10 @@ fn chat(id: &str, kind: Kind, title: &str, last: (&str, &str, i64), unread: bool
             reply: false,
             event: None,
         }),
+        last_message: None,
         unread,
         read_up_to: None,
+        read_at: None,
         pinned: false,
         muted,
         join_url: None,
@@ -184,8 +186,10 @@ impl Backend for Demo {
                     kind: Kind::Channel,
                     title: c.name.clone(),
                     last: Some(channel_preview(&c.id)),
+                    last_message: None,
                     unread: c.unread,
                     read_up_to: None,
+                    read_at: None,
                     pinned: c.pinned,
                     muted: false,
                     join_url: None,
@@ -198,6 +202,9 @@ impl Backend for Demo {
         // Read up to yesterday's messages: today's are new.
         if let Some(maya) = conversations.iter_mut().find(|c| c.id == "19:maya") {
             maya.read_up_to = Some(3002);
+        }
+        for c in &mut conversations {
+            c.last_message = self.messages(&c.id)?.last().and_then(Message::read_target);
         }
         Ok(Directory { teams, conversations })
     }
@@ -453,7 +460,7 @@ impl Backend for Demo {
         Ok(())
     }
 
-    fn mark_read(&self, _conversation: &str, _message: &str) -> Result<()> {
+    fn mark_read(&self, _conversation: &str, _target: &ReadTarget, _at: i64) -> Result<()> {
         Ok(())
     }
 
@@ -676,6 +683,7 @@ fn message(id: &str, root: Option<&str>, who: &str, at: i64, html: &str, card: O
     let body: Vec<Block> = text::from_html(html);
     Message {
         id: id.into(),
+        client_id: None,
         root: root.map(str::to_string),
         author: author(who),
         at,

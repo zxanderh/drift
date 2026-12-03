@@ -53,32 +53,19 @@ pub fn show(title: &str, subtitle: Option<&str>, body: &str, on_click: impl FnOn
     if bundled() {
         center::show(title, subtitle, body, Box::new(on_click));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    show_unix(title, subtitle, body, None, on_click);
+    #[cfg(windows)]
     {
         let body = match subtitle {
             Some(subtitle) => format!("{subtitle}: {body}"),
             None => body.to_string(),
         };
-        // Some Linux notification servers read the body as markup.
-        #[cfg(unix)]
-        let (title, body) = (escape_markup(title), escape_markup(&body));
         let title = title.to_string();
         let spawned = std::thread::Builder::new().name("notification".into()).spawn(move || {
             let mut n = notify_rust::Notification::new();
             n.summary(&title).body(&body).appname("drift");
-            // The desktop's own sound for a new message (freedesktop's sound theme).
-            #[cfg(unix)]
-            if sound() {
-                n.sound_name("message-new-instant");
-            }
             match n.show() {
-                #[cfg(unix)]
-                Ok(handle) => handle.wait_for_action(|action| {
-                    if action == "default" {
-                        on_click();
-                    }
-                }),
-                #[cfg(windows)]
                 Ok(_) => drop(on_click),
                 Err(e) => log_warn!("could not show a notification: {e}"),
             }
@@ -86,6 +73,117 @@ pub fn show(title: &str, subtitle: Option<&str>, body: &str, on_click: impl FnOn
         if let Err(e) = spawned {
             log_warn!("could not show a notification: {e}");
         }
+    }
+}
+
+/// One tray notification per conversation on Linux. Ubuntu Dock counts the tray entries.
+#[derive(Default)]
+pub struct ChatNotifications {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    shown: std::collections::HashMap<String, (i64, async_channel::Sender<()>)>,
+}
+
+impl ChatNotifications {
+    pub fn show(
+        &mut self,
+        message: Option<(&str, i64)>,
+        title: &str,
+        subtitle: Option<&str>,
+        body: &str,
+        on_click: impl FnOnce() + Send + 'static,
+    ) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some((chat, id)) = message {
+            self.shown.retain(|_, (_, dismiss)| !dismiss.is_closed());
+            if self.shown.get(chat).is_some_and(|(shown, _)| *shown >= id) {
+                return;
+            }
+            let (dismiss, closed) = async_channel::bounded(1);
+            // Dropping the previous sender closes its notification.
+            self.shown.insert(chat.to_owned(), (id, dismiss));
+            show_unix(title, subtitle, body, Some(closed), on_click);
+            return;
+        }
+        let _ = message;
+        show(title, subtitle, body, on_click);
+    }
+
+    pub fn read_up_to(&mut self, chat: &str, id: i64) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if self.shown.get(chat).is_some_and(|(shown, _)| *shown <= id) {
+            self.shown.remove(chat);
+        }
+        let _ = (chat, id);
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::ChatNotifications;
+
+    #[test]
+    fn reading_dismisses_only_the_matching_chat_at_or_before_the_read_position() {
+        let mut notifications = ChatNotifications::default();
+        let (dismiss, first) = async_channel::bounded(1);
+        notifications.shown.insert("first".into(), (20, dismiss));
+        let (dismiss, second) = async_channel::bounded(1);
+        notifications.shown.insert("second".into(), (10, dismiss));
+
+        notifications.read_up_to("first", 19);
+        assert!(!first.is_closed());
+        notifications.read_up_to("first", 20);
+        assert!(first.is_closed());
+        assert!(!second.is_closed());
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn show_unix(
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    closed: Option<async_channel::Receiver<()>>,
+    on_click: impl FnOnce() + Send + 'static,
+) {
+    use futures_lite::future::{block_on, race};
+    use notify_rust::{Notification, NotificationResponse};
+
+    let body = if body.trim().is_empty() { "New message" } else { body };
+    let body = subtitle.map_or_else(|| escape_markup(body), |place| escape_markup(&format!("{place}: {body}")));
+    let title = escape_markup(title);
+    let spawned = std::thread::Builder::new().name("notification".into()).spawn(move || {
+        if closed.as_ref().is_some_and(async_channel::Receiver::is_closed) {
+            return;
+        }
+        block_on(async {
+            let mut notification = Notification::new();
+            notification.summary(&title).body(&body).appname("drift").action("default", "Open");
+            if sound() {
+                notification.sound_name("message-new-instant");
+            }
+            let result = notification.show_async().await;
+            let handle = match result {
+                Ok(handle) => handle,
+                Err(e) => return log_warn!("could not show a notification: {e}"),
+            };
+            let action = handle.wait_for_action_async(|response| {
+                if matches!(response, NotificationResponse::Default) {
+                    on_click();
+                }
+            });
+            if let Some(closed) = closed {
+                race(action, async {
+                    let _ = closed.recv().await;
+                    handle.close_async().await;
+                })
+                .await;
+            } else {
+                action.await;
+            }
+        });
+    });
+    if let Err(e) = spawned {
+        log_warn!("could not show a notification: {e}");
     }
 }
 

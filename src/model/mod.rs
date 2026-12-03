@@ -33,10 +33,14 @@ pub struct Conversation {
     /// The topic, or for chats without one, the other members' names (filled later).
     pub title: String,
     pub last: Option<Preview>,
+    /// The newest server message's IDs, even if it has no preview.
+    pub last_message: Option<ReadTarget>,
     /// Something arrived after what was last read.
     pub unread: bool,
     /// The id of the last message read (message ids are times in ms), if known.
     pub read_up_to: Option<i64>,
+    /// When the read position was set, in Unix milliseconds.
+    pub read_at: Option<i64>,
     /// Pinned to the top of the list (a favourite in Teams).
     pub pinned: bool,
     pub muted: bool,
@@ -160,6 +164,7 @@ impl Follow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: String,
+    pub client_id: Option<String>,
     /// The post a channel reply answers; None for posts and chat messages.
     pub root: Option<String>,
     pub author: Author,
@@ -178,6 +183,21 @@ pub struct Message {
     pub sending: bool,
     /// Not a message but something that happened (someone added, …), shown as a line.
     pub event: Option<event::Event>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadTarget {
+    pub id: i64,
+    pub client_id: Option<String>,
+}
+
+impl Message {
+    pub fn read_target(&self) -> Option<ReadTarget> {
+        if self.sending {
+            return None;
+        }
+        Some(ReadTarget { id: self.id.parse().ok()?, client_id: self.client_id.clone() })
+    }
 }
 
 /// Where an activity happened: the conversation, its name, and what it was.

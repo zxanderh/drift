@@ -2,7 +2,9 @@
 //! the UI only sees this trait and the `model` types.
 
 use crate::model::markdown::Outgoing;
-use crate::model::{Availability, ConversationId, CustomEmoji, Directory, Meeting, Message, Person, Picture, Presence, SearchHit, Status};
+use crate::model::{
+    Availability, ConversationId, CustomEmoji, Directory, Meeting, Message, Person, Picture, Presence, ReadTarget, SearchHit, Status,
+};
 use std::fmt;
 use std::sync::Arc;
 
@@ -133,7 +135,7 @@ pub trait Backend: Send + Sync {
     fn react(&self, conversation: &str, message: &str, key: &str, add: bool) -> Result<()>;
 
     /// Tell the service the conversation is read up to `message` (Teams shows it read too).
-    fn mark_read(&self, conversation: &str, message: &str) -> Result<()>;
+    fn mark_read(&self, conversation: &str, target: &ReadTarget, at: i64) -> Result<()>;
 
     /// Up to which message each member of a chat has read: their id, and the id of
     /// the last message they've seen (message ids are times in ms).

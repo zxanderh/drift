@@ -81,6 +81,8 @@ windows-native-keyring-store = { version = "1", default-features = false }
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # The system's notifications for new messages (macOS uses its notification center).
 notify-rust = "4"
+async-channel = "2"
+futures-lite = "2"
 dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [profile.release]
