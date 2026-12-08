@@ -10,7 +10,7 @@ const WIDTH: f32 = 380.0;
 /// How far ahead a reminder may be set, in days.
 const FURTHEST: i64 = 365;
 /// Times offered with a click.
-const TIMES: [(&str, i64); 4] = [("09:00", 9 * 60), ("12:00", 12 * 60), ("15:00", 15 * 60), ("17:00", 17 * 60)];
+const TIMES: [i64; 4] = [9 * 60, 12 * 60, 15 * 60, 17 * 60];
 
 /// A reminder being set: for which message, on which day (days from today), at
 /// what time (as typed).
@@ -24,17 +24,25 @@ pub struct Custom {
 impl Custom {
     /// Starting at the next full hour (tomorrow's first, past 23:00).
     pub fn new(message: Message) -> Custom {
-        let next = time::minutes_of_day(time::now_ms()) / 60 + 1;
+        let now = time::now_ms();
+        let next = time::minutes_of_day(now) / 60 + 1;
         let (day, hour) = if next >= 24 { (1, 9) } else { (0, next) };
-        Custom { message, day, time: format!("{hour:02}:00"), focused: false }
+        let minutes = hour * 60;
+        let time = editable_time(time::clock(time::local_at(now, day, minutes)), minutes);
+        Custom { message, day, time, focused: false }
     }
 
     /// When the reminder would be, or why it can't be.
     fn when(&self, now: i64) -> Result<i64, &'static str> {
-        let minutes = time::parse_clock(&self.time).ok_or("Type a time like 14:30")?;
+        let minutes = time::parse_clock(&self.time).ok_or("Type a time like 2:30 PM or 14:30")?;
         let at = time::local_at(now, self.day, minutes);
         if at <= now { Err("That time has passed") } else { Ok(at) }
     }
+}
+
+/// A localized label can include text the time field does not parse.
+fn editable_time(label: String, minutes: i64) -> String {
+    if time::parse_clock(&label) == Some(minutes) { label } else { format!("{:02}:{:02}", minutes / 60, minutes % 60) }
 }
 
 pub fn show(ctx: &egui::Context, ws: &mut Workspace) {
@@ -78,10 +86,11 @@ pub fn show(ctx: &egui::Context, ws: &mut Workspace) {
         let mut enter = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            let example = 14 * 60 + 30;
             let field = ui.add(
                 egui::TextEdit::singleline(&mut custom.time)
                     .font(ty::body())
-                    .hint_text("14:30")
+                    .hint_text(editable_time(time::clock(time::local_at(now, custom.day, example)), example))
                     .desired_width(84.0)
                     .margin(Margin::symmetric(8, 6)),
             );
@@ -91,10 +100,12 @@ pub fn show(ctx: &egui::Context, ws: &mut Workspace) {
             }
             enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(6.0);
-            for (label, minutes) in TIMES {
-                let on = time::parse_clock(&custom.time) == Some(minutes);
-                if ui.add(egui::Button::new(RichText::new(label).font(ty::small())).selected(on).min_size(vec2(0.0, 30.0))).clicked() {
-                    custom.time = label.to_string();
+            let selected = time::parse_clock(&custom.time);
+            for minutes in TIMES {
+                let label = time::clock(time::local_at(now, custom.day, minutes));
+                let on = selected == Some(minutes);
+                if ui.add(egui::Button::new(RichText::new(&label).font(ty::small())).selected(on).min_size(vec2(0.0, 30.0))).clicked() {
+                    custom.time = editable_time(label, minutes);
                 }
             }
         });

@@ -277,7 +277,8 @@ mod tests {
     fn says_until_when_someone_is_away() {
         let now = time::local_at(time::now_ms(), 0, 10 * 60);
         assert_eq!(until_words(time::local_at(now, 1, 0), now), "back tomorrow");
-        assert_eq!(until_words(time::local_at(now, 0, 17 * 60), now), "until today 17:00");
+        let this_evening = time::local_at(now, 0, 17 * 60);
+        assert_eq!(until_words(this_evening, now), format!("until today {}", time::clock(this_evening)));
         assert!(until_words(time::local_at(now, 5, 0), now).starts_with("back "));
         assert_eq!(teams_link("chat", "a@b.example"), "https://teams.microsoft.com/l/chat/0/0?users=a%40b.example");
     }

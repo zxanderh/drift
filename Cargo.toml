@@ -48,7 +48,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSView",
     "NSWindow",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSObject", "NSData", "NSGeometry", "NSProcessInfo"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSObject", "NSData", "NSGeometry", "NSProcessInfo", "NSDate", "NSDateFormatter", "NSFormatter"] }
 # The window behind egui's, to move the traffic lights.
 raw-window-handle = "0.6"
 # Notifications from the app bundle, through the system's notification center.
@@ -74,7 +74,7 @@ tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # The local time zone for message times.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time", "Win32_Globalization"] }
 notify-rust = "4"
 windows-native-keyring-store = { version = "1", default-features = false }
 

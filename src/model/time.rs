@@ -117,10 +117,92 @@ fn local(ms: i64) -> Civil {
     civil(t + local_offset(t))
 }
 
-/// `14:05`, local time.
+/// Local time to the minute, using the system clock preference.
+#[cfg(not(target_os = "macos"))]
 pub fn clock(ms: i64) -> String {
     let c = local(ms);
+    #[cfg(windows)]
+    if let Some(formatted) = windows_clock(c) {
+        return formatted;
+    }
+    #[cfg(target_os = "linux")]
+    if uses_12_hour_clock() {
+        return format!("{}:{:02} {}", (c.hour + 11) % 12 + 1, c.minute, if c.hour < 12 { "AM" } else { "PM" });
+    }
     format!("{:02}:{:02}", c.hour, c.minute)
+}
+
+#[cfg(windows)]
+fn windows_clock(c: Civil) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::SYSTEMTIME,
+        Globalization::{GetTimeFormatEx, TIME_NOSECONDS},
+    };
+    let time = SYSTEMTIME {
+        wYear: c.year as u16,
+        wMonth: c.month as u16,
+        wDay: c.day as u16,
+        wHour: c.hour as u16,
+        wMinute: c.minute as u16,
+        wSecond: 0,
+        wMilliseconds: 0,
+        wDayOfWeek: 0,
+    };
+    let mut buffer = [0u16; 128];
+    // SAFETY: `time` is initialized and `buffer` is writable for its stated length.
+    let len =
+        unsafe { GetTimeFormatEx(std::ptr::null(), TIME_NOSECONDS, &time, std::ptr::null(), buffer.as_mut_ptr(), buffer.len() as i32) };
+    (len > 1).then(|| String::from_utf16_lossy(&buffer[..len as usize - 1]))
+}
+
+/// Local time to the minute, using the system clock preference.
+#[cfg(target_os = "macos")]
+pub fn clock(ms: i64) -> String {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+    thread_local! {
+        static FORMATTER: Retained<NSDateFormatter> = {
+            let formatter = NSDateFormatter::new();
+            formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
+            formatter
+        };
+    }
+    let date = NSDate::dateWithTimeIntervalSince1970(ms as f64 / 1000.0);
+    FORMATTER.with(|formatter| formatter.stringFromDate(&date).to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn uses_12_hour_clock() -> bool {
+    use std::sync::OnceLock;
+    static TWELVE_HOUR: OnceLock<bool> = OnceLock::new();
+    *TWELVE_HOUR.get_or_init(|| {
+        // GNOME's clock preference takes precedence over LC_TIME. Read it once;
+        // clock() is used on every rendered message.
+        let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.split(':').any(|name| name == "GNOME"));
+        if gnome
+            && let Ok(output) =
+                std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "clock-format"]).output()
+            && output.status.success()
+        {
+            match output.stdout.trim_ascii() {
+                b"'12h'" => return true,
+                b"'24h'" => return false,
+                _ => {}
+            }
+        }
+        // SAFETY: newlocale reads LC_TIME from the environment. T_FMT belongs
+        // to the resulting locale and is read only before we free that locale.
+        unsafe {
+            let locale = libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut());
+            if locale.is_null() {
+                return false;
+            }
+            let format = std::ffi::CStr::from_ptr(libc::nl_langinfo_l(libc::T_FMT, locale)).to_string_lossy();
+            let twelve_hour = ["%I", "%OI", "%l", "%r"].into_iter().any(|field| format.contains(field));
+            libc::freelocale(locale);
+            twelve_hour
+        }
+    })
 }
 
 /// For the day dividers in a conversation: `Today`, `Yesterday`, `Monday 27 October`.
@@ -158,22 +240,36 @@ pub fn minutes_of_day(ms: i64) -> i64 {
     i64::from(c.hour) * 60 + i64::from(c.minute)
 }
 
-/// A time of day as typed (`9`, `09:30`, `9.30`, `930`, `1745`) in minutes past
+/// A time of day as typed (`9`, `09:30`, `9.30`, `930`, `1745`, `2:30 PM`) in minutes past
 /// midnight; None for anything else.
 pub fn parse_clock(s: &str) -> Option<i64> {
     let s = s.trim();
+    let suffix_at = s.len().saturating_sub(2);
+    let suffix = s.get(suffix_at..).unwrap_or_default();
+    let (s, meridiem) = if suffix.eq_ignore_ascii_case("am") {
+        (s[..suffix_at].trim_end(), Some(false))
+    } else if suffix.eq_ignore_ascii_case("pm") {
+        (s[..suffix_at].trim_end(), Some(true))
+    } else {
+        (s, None)
+    };
     let (h, m) = match s.split_once([':', '.']) {
         Some((h, m)) if m.len() == 2 => (h, m),
         Some(_) => return None,
         None if s.len() <= 2 => (s, "0"),
-        None if s.len() <= 4 => s.split_at(s.len() - 2),
+        None if s.len() <= 4 => s.split_at_checked(s.len() - 2)?,
         None => return None,
     };
     if h.is_empty() || !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
     let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
-    (h < 24 && m < 60).then_some(h * 60 + m)
+    match meridiem {
+        Some(pm) if (1..=12).contains(&h) && m < 60 => Some((h % 12 + i64::from(pm) * 12) * 60 + m),
+        Some(_) => None,
+        None if h < 24 && m < 60 => Some(h * 60 + m),
+        None => None,
+    }
 }
 
 /// The day `days` after `now`'s: `Today`, `Tomorrow`, `Wednesday 26 November`.
@@ -274,15 +370,28 @@ mod tests {
         let now = now_ms();
         let at = tomorrow_at(now, 8);
         assert_eq!(day_number(at), day_number(now) + 1);
-        assert_eq!(clock(at), "08:00");
+        assert_eq!(minutes_of_day(at), 8 * 60);
     }
 
     #[test]
     fn reads_times_as_typed() {
-        for (typed, minutes) in [("9", 540), ("09:30", 570), ("9.30", 570), ("930", 570), ("1745", 1065), (" 0 ", 0), ("23:59", 1439)] {
+        for (typed, minutes) in [
+            ("9", 540),
+            ("09:30", 570),
+            ("9.30", 570),
+            ("930", 570),
+            ("1745", 1065),
+            (" 0 ", 0),
+            ("23:59", 1439),
+            ("2:30 PM", 870),
+            ("12:00 AM", 0),
+            ("12:00 PM", 720),
+            ("2:30 am", 150),
+            ("9:30pm", 1290),
+        ] {
             assert_eq!(parse_clock(typed), Some(minutes), "{typed}");
         }
-        for typed in ["", "24", "9:3", "12:60", "abc", "9:30pm", "12345", ":30"] {
+        for typed in ["", "24", "9:3", "12:60", "abc", "12345", ":30", "13:00 PM", "0:30 AM", "9é", "午"] {
             assert_eq!(parse_clock(typed), None, "{typed}");
         }
     }
@@ -292,7 +401,6 @@ mod tests {
         let now = now_ms();
         let at = local_at(now, 3, 17 * 60 + 45);
         assert_eq!(day_number(at), day_number(now) + 3);
-        assert_eq!(clock(at), "17:45");
         assert_eq!(minutes_of_day(at), 17 * 60 + 45);
         assert_eq!(day_ahead(now, 0), "Today");
         assert_eq!(day_ahead(now, 1), "Tomorrow");
@@ -306,7 +414,7 @@ mod tests {
         let days = day_number(at) - day_number(now);
         assert!((1..=7).contains(&days), "{days}");
         assert_eq!((day_number(at) + 3).rem_euclid(7), 0);
-        assert_eq!(clock(at), "09:00");
+        assert_eq!(minutes_of_day(at), 9 * 60);
         assert!(ahead(at, now).starts_with(if days == 1 { "Tomorrow" } else { "Monday" }));
         assert_eq!(ahead(now, now), clock(now));
     }
