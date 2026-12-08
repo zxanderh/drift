@@ -81,16 +81,25 @@ fn listen() {
         std::process::exit(1);
     };
     let teams = std::sync::Arc::new(teams::Teams::new(session));
-    teams.clone().listen(Box::new(|push| match push {
-        Push::Live(live) => println!("{}", if live { "live" } else { "down" }),
-        Push::Everything => println!("fetch everything"),
-        Push::Conversation(id) => println!("change in a conversation ({})", id.split(':').next().unwrap_or("?")),
-        Push::Message { .. } => println!("a message"),
-        Push::Call { .. } => println!("a call"),
-        Push::Typing { typing, .. } => println!("{}", if typing { "someone is typing" } else { "someone stopped typing" }),
+    let (tx, rx) = std::sync::mpsc::channel();
+    teams.clone().listen(Box::new(move |push| {
+        let _ = tx.send(push);
     }));
-    loop {
-        std::thread::park();
+    for push in rx {
+        match push {
+            Push::Live(live) => println!("{}", if live { "live" } else { "down" }),
+            Push::Everything => println!("fetch everything"),
+            Push::RecoverMessages(done) => {
+                println!("recovering missed chat events");
+                if teams.directory().is_ok() {
+                    let _ = done.send(());
+                }
+            }
+            Push::Conversation(id) => println!("change in a conversation ({})", id.split(':').next().unwrap_or("?")),
+            Push::Message { .. } => println!("a message"),
+            Push::Call { .. } => println!("a call"),
+            Push::Typing { typing, .. } => println!("{}", if typing { "someone is typing" } else { "someone stopped typing" }),
+        }
     }
 }
 

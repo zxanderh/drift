@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::Weak;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
@@ -40,6 +41,56 @@ struct Info {
     surl: String,
     connect_params: serde_json::Map<String, Value>,
     ccid: Option<String>,
+}
+
+/// Trouter can repeat a loss notice while the refresh or its acknowledgment is in flight.
+#[derive(Default)]
+struct ChatLoss {
+    queued: Vec<Value>,
+    recovering: Option<(Vec<Value>, Receiver<()>)>,
+    processed: Vec<Value>,
+}
+
+impl ChatLoss {
+    fn record(&mut self, indicators: &[Value]) -> Vec<Value> {
+        let mut already_processed = Vec::new();
+        for indicator in indicators.iter().filter(|i| i["tag"] == "messaging") {
+            if self.processed.contains(indicator) {
+                already_processed.push(indicator.clone());
+            } else if !self.recovering.as_ref().is_some_and(|(active, _)| active.contains(indicator)) && !self.queued.contains(indicator) {
+                self.queued.push(indicator.clone());
+            }
+        }
+        already_processed
+    }
+
+    fn start(&mut self) -> Option<Sender<()>> {
+        if self.recovering.is_some() || self.queued.is_empty() {
+            return None;
+        }
+        let (done, ready) = mpsc::channel();
+        self.recovering = Some((std::mem::take(&mut self.queued), ready));
+        Some(done)
+    }
+
+    fn finish(&mut self) -> Result<Option<Vec<Value>>> {
+        let Some((_, done)) = &self.recovering else { return Ok(None) };
+        match done.try_recv() {
+            Ok(()) => {
+                let (indicators, _) = self.recovering.take().unwrap();
+                self.processed.extend(indicators.iter().cloned());
+                Ok(Some(indicators))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(Error::Network("missed-message recovery was interrupted".into())),
+        }
+    }
+}
+
+fn processed_loss(socket: &mut Socket, sequence: &mut u64, indicators: &[Value]) -> Result<()> {
+    *sequence += 1;
+    let event = json!({"name": "trouter.processed_message_loss", "args": [{"droppedIndicators": indicators}]});
+    send(socket, format!("5:{sequence}+::{event}"))
 }
 
 /// Keep a Trouter socket open for as long as `teams` lives and `to` takes pushes.
@@ -86,7 +137,19 @@ fn session(teams: &Teams, endpoint: &str, connections: &mut u64, to: &dyn Fn(Pus
     let mut heard = Instant::now();
     let mut registered: Option<Instant> = None;
     let mut sequence = 0u64;
+    let mut loss = ChatLoss::default();
     loop {
+        let processed = loss.finish()?;
+        if let Some(indicators) = &processed {
+            processed_loss(&mut socket, &mut sequence, indicators)?;
+            log_debug!("trouter: acknowledged {} recovered chat loss indicators", indicators.len());
+        }
+        if let Some(done) = loss.start() {
+            to(Push::Live(false));
+            to(Push::RecoverMessages(done));
+        } else if processed.is_some() {
+            to(Push::Live(true));
+        }
         if pinged.elapsed() >= PING_EVERY {
             sequence += 1;
             send(&mut socket, format!("5:{sequence}+::{{\"name\":\"ping\"}}"))?;
@@ -148,7 +211,14 @@ fn session(teams: &Teams, endpoint: &str, connections: &mut u64, to: &dyn Fn(Pus
                 let event = payload(&frame).and_then(|p| serde_json::from_str::<Value>(p).ok()).unwrap_or_default();
                 log_debug!("trouter: event {}", event["name"].as_str().unwrap_or("?"));
                 if event["name"] == "trouter.message_loss" {
-                    to(Push::Everything);
+                    if let Some(indicators) = event["args"][0]["droppedIndicators"].as_array() {
+                        let already_processed = loss.record(indicators);
+                        if !already_processed.is_empty() {
+                            processed_loss(&mut socket, &mut sequence, &already_processed)?;
+                        }
+                    } else {
+                        to(Push::Everything);
+                    }
                 }
             }
             _ => {}
@@ -457,6 +527,25 @@ mod tests {
         assert_eq!(payload("1::"), None);
         assert_eq!(ack_id("5:7+::{}"), Some("7"));
         assert_eq!(ack_id("5:::{}"), None);
+    }
+
+    #[test]
+    fn acknowledges_chat_loss_only_after_recovery() {
+        let chat = json!({"tag": "messaging", "etag": "one"});
+        let next_chat = json!({"tag": "messaging", "etag": "two"});
+        let presence = json!({"tag": "presence", "etag": "one"});
+        let mut loss = ChatLoss::default();
+        assert!(loss.record(&[chat.clone(), presence.clone()]).is_empty());
+        let done = loss.start().unwrap();
+        assert!(loss.record(&[chat.clone(), next_chat.clone()]).is_empty());
+        assert!(loss.start().is_none());
+        assert_eq!(loss.finish().unwrap(), None);
+        done.send(()).unwrap();
+        assert_eq!(loss.finish().unwrap(), Some(vec![chat.clone()]));
+        assert_eq!(loss.record(&[chat.clone(), presence]), vec![chat]);
+        let done = loss.start().unwrap();
+        done.send(()).unwrap();
+        assert_eq!(loss.finish().unwrap(), Some(vec![next_chat]));
     }
 
     #[test]

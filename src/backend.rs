@@ -38,13 +38,15 @@ pub enum FilePlace {
 }
 
 /// A change the service pushes as it happens.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Push {
     /// Something new or changed in a conversation.
     Conversation(ConversationId),
     /// Pushes may have been missed: fetch everything again.
     Everything,
-    /// Whether pushes are coming (the socket is up).
+    /// Recover the chat directory and open conversation, then signal success.
+    RecoverMessages(std::sync::mpsc::Sender<()>),
+    /// Whether pushes can be relied on between the normal, slower refreshes.
     Live(bool),
     /// A new or changed message, as pushed (shown before the conversation is fetched again).
     Message { conversation: ConversationId, message: Box<crate::model::Message> },

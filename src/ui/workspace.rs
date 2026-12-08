@@ -16,14 +16,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-/// How often the sidebar is fetched again.
+/// How often the sidebar is fetched in front when pushes are unavailable.
 const DIRECTORY_EVERY: Duration = Duration::from_secs(10);
-/// How often the sidebar and the open conversation are fetched again while the
-/// service pushes changes (in case a push goes missing).
-const PUSHED_EVERY: Duration = Duration::from_secs(60);
-/// How often the open conversation is fetched again.
-const MESSAGES_EVERY: Duration = Duration::from_secs(20);
-/// How often the open conversation is fetched again while drift is in front.
+/// How often chat data is polled in the background or while relying on pushes.
+const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// Foreground interval for read receipts and, without pushes, the Activity feed.
+const CHAT_DETAILS_FRONT_EVERY: Duration = Duration::from_secs(20);
+/// How often the open conversation is fetched in front when pushes are unavailable.
 const MESSAGES_FRONT_EVERY: Duration = Duration::from_secs(5);
 /// How many of a conversation's newest messages are shown at first, and how many
 /// more each "Show earlier" adds.
@@ -112,6 +111,7 @@ pub struct Workspace {
     /// The list, with the user's name and id (read off the UI thread: they wait on the sign-in).
     directory_load: Load<(Directory, String, String), Error>,
     directory_at: Option<Instant>,
+    recovery: Option<Recovery>,
     pub open: Option<ConversationId>,
     /// The conversations open in tabs, in their order (the open one among them).
     pub chat_tabs: Vec<ConversationId>,
@@ -347,6 +347,12 @@ struct Outbox {
     editing: Option<String>,
 }
 
+struct Recovery {
+    done: Sender<()>,
+    directory_ready: bool,
+    messages_ready: bool,
+}
+
 /// A message deleted on screen, sent to the service once its Undo has run out.
 pub struct PendingDelete {
     conversation: String,
@@ -477,6 +483,7 @@ impl Workspace {
             directory: None,
             directory_load: Load::Idle,
             directory_at: None,
+            recovery: None,
             chat_tabs: open.iter().cloned().collect(),
             tab_replaced: None,
             back: Vec::new(),
@@ -1595,6 +1602,7 @@ impl Workspace {
                 self.keep_draft();
                 self.open = None;
                 self.messages = None;
+                self.recovery_chat_changed();
             }
         } else {
             set.remove(id);
@@ -1702,6 +1710,14 @@ impl Workspace {
                     self.directory_at = None;
                     self.messages_at = None;
                     self.activity_at = None;
+                }
+                Push::RecoverMessages(done) => {
+                    self.directory_load = Load::Idle;
+                    self.messages_load = Load::Idle;
+                    self.directory_at = None;
+                    self.messages_at = None;
+                    self.activity_at = None;
+                    self.recovery = Some(Recovery { done, directory_ready: false, messages_ready: self.open.is_none() });
                 }
                 Push::Conversation(id) => {
                     // A message in: whoever was typing it is done.
@@ -1820,6 +1836,10 @@ impl Workspace {
                     self.started_here.retain(|s| directory.conversation(&s.id).is_none());
                     keep_started(&mut directory, &self.started_here);
                     self.directory = Some(directory);
+                    if let Some(recovery) = self.recovery.as_mut() {
+                        recovery.directory_ready = true;
+                    }
+                    self.finish_recovery();
                     self.queue_prefetch();
                     self.check_new();
                     self.error = None;
@@ -1959,6 +1979,10 @@ impl Workspace {
                     self.with_sent_here(&id, &mut messages);
                     self.with_older(&mut messages);
                     self.messages = Some(messages);
+                    if let Some(recovery) = self.recovery.as_mut() {
+                        recovery.messages_ready = true;
+                    }
+                    self.finish_recovery();
                     self.mark_read(ctx);
                     self.reach_focus(ctx);
                     // Finding while the messages came in: show the newest match.
@@ -2002,10 +2026,10 @@ impl Workspace {
         if focused {
             self.mark_read(ctx);
         }
-        let (directory_every, messages_every) = match (self.live, focused) {
-            (true, _) => (PUSHED_EVERY, PUSHED_EVERY),
-            (false, true) => (DIRECTORY_EVERY, MESSAGES_FRONT_EVERY),
-            (false, false) => (DIRECTORY_EVERY, MESSAGES_EVERY),
+        let (directory_every, messages_every, activity_every) = if focused && !self.live {
+            (DIRECTORY_EVERY, MESSAGES_FRONT_EVERY, CHAT_DETAILS_FRONT_EVERY)
+        } else {
+            (SYNC_EVERY, SYNC_EVERY, SYNC_EVERY)
         };
         if !self.directory_load.is_running() && due(self.directory_at, directory_every) {
             self.directory_at = Some(Instant::now());
@@ -2073,10 +2097,11 @@ impl Workspace {
             self.status_load = Load::start(ctx, move || backend.status());
         }
         // Who has read how far, in a chat (for "Seen").
+        let read_every = if focused { CHAT_DETAILS_FRONT_EVERY } else { SYNC_EVERY };
         if let Some(id) = self.open.clone()
             && self.directory.as_ref().and_then(|d| d.conversation(&id)).is_some_and(|c| matches!(c.kind, Kind::Chat | Kind::Meeting))
             && !self.read_load.is_running()
-            && due(self.read_at, MESSAGES_EVERY)
+            && due(self.read_at, read_every)
         {
             self.read_at = Some(Instant::now());
             let backend = self.backend.clone();
@@ -2084,7 +2109,7 @@ impl Workspace {
         }
         // The feed is fetched whatever's shown: its unread count is on the Activity tab.
         if !self.activity_load.is_running()
-            && due(self.activity_at, if self.live { PUSHED_EVERY } else { MESSAGES_EVERY })
+            && due(self.activity_at, activity_every)
             && let Some(feeds) = self.directory.as_ref().map(|d| d.activity_feeds().iter().map(|c| c.id.clone()).collect::<Vec<_>>())
             && !feeds.is_empty()
         {
@@ -2105,6 +2130,21 @@ impl Workspace {
         match e {
             Error::Network(_) => self.offline = true,
             e => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn recovery_chat_changed(&mut self) {
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.messages_ready = self.open.is_none();
+        }
+        self.finish_recovery();
+    }
+
+    fn finish_recovery(&mut self) {
+        if self.recovery.as_ref().is_some_and(|r| r.directory_ready && r.messages_ready)
+            && let Some(recovery) = self.recovery.take()
+        {
+            let _ = recovery.done.send(());
         }
     }
 
@@ -2350,6 +2390,7 @@ impl Workspace {
             self.forward.clear();
         }
         self.open = Some(id.to_string());
+        self.recovery_chat_changed();
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(30);
@@ -2889,6 +2930,63 @@ mod tests {
         assert!(ws.marked.is_none());
         ws.mark_read(&in_front(true));
         assert!(ws.marked.as_ref().is_some_and(|(c, _)| c == "19:maya"));
+    }
+
+    #[test]
+    fn background_chat_polls_wait_one_minute_even_without_push() {
+        let mut ws = workspace("19:maya");
+        ws.directory = Some(crate::demo::Demo.directory().unwrap());
+        ws.notifications = false;
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(false);
+        ctx.begin_pass(input);
+
+        let last = Some(Instant::now() - Duration::from_secs(50));
+        (ws.directory_at, ws.messages_at, ws.activity_at, ws.read_at) = (last, last, last, last);
+        ws.tick(&ctx);
+        assert_eq!((ws.directory_at, ws.messages_at, ws.activity_at, ws.read_at), (last, last, last, last));
+
+        let due = Some(Instant::now() - Duration::from_secs(61));
+        (ws.directory_at, ws.messages_at, ws.activity_at, ws.read_at) = (due, due, due, due);
+        ws.tick(&ctx);
+        assert!([ws.directory_at, ws.messages_at, ws.activity_at, ws.read_at].into_iter().all(|at| at > last));
+    }
+
+    #[test]
+    fn message_loss_waits_for_fresh_successful_loads() {
+        let id = "19:maya";
+        let mut ws = workspace(id);
+        ws.notifications = false;
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+
+        let (old_directory, rx) = std::sync::mpsc::channel();
+        ws.directory_load = Load::Running(rx);
+        let (old_messages, rx) = std::sync::mpsc::channel();
+        ws.messages_load = Load::Running(rx);
+        let (push, rx) = std::sync::mpsc::channel();
+        ws.pushes = rx;
+        let (done, recovered) = std::sync::mpsc::channel();
+        push.send(Push::RecoverMessages(done)).unwrap();
+        ws.tick(&ctx);
+        assert!(old_directory.send(Err(Error::Network("stale".into()))).is_err());
+        assert!(old_messages.send(Err(Error::Network("stale".into()))).is_err());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((crate::demo::Demo.directory().unwrap(), ws.me.clone(), ws.me_id.clone()))).unwrap();
+        ws.directory_load = Load::Running(rx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(Error::Network("try again".into()))).unwrap();
+        ws.messages_load = Load::Running(rx);
+        ws.tick(&ctx);
+        assert_eq!(recovered.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((id.to_string(), crate::demo::Demo.messages(id).unwrap()))).unwrap();
+        ws.messages_load = Load::Running(rx);
+        ws.tick(&ctx);
+        assert_eq!(recovered.try_recv(), Ok(()));
     }
 
     #[test]
