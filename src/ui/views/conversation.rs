@@ -366,7 +366,7 @@ fn head(ui: &mut Ui, ws: &mut Workspace, rect: Rect, directory: &Directory, id: 
         response
     };
     if let Some(url) = &join
-        && square(ui, Icon::Video, "Join the meeting (Teams on the web)").clicked()
+        && square(ui, Icon::Video, "Join the meeting in Teams").clicked()
     {
         ui.ctx().open_url(egui::OpenUrl::new_tab(crate::teams::web_join(url)));
     }

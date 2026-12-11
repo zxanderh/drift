@@ -506,7 +506,7 @@ fn teams(ui: &mut Ui, ws: &mut Workspace, d: &Directory) {
 }
 
 /// The calendar: meetings from today on, by day; the one on now stands out. A click
-/// opens the meeting's chat; Join opens it in Teams on the web.
+/// opens the meeting's chat; Join opens the meeting in Teams.
 fn meetings(ui: &mut Ui, ws: &mut Workspace, d: &Directory) {
     let p = colors();
     let Some(all) = ws.meetings.clone() else {
@@ -618,7 +618,7 @@ fn meeting_row(ui: &mut Ui, ws: &mut Workspace, d: &Directory, m: &crate::model:
         && let Some(url) = &m.join_url
     {
         let button = Rect::from_min_size(pos2(rect.right() - 12.0 - 56.0, rect.center().y - 14.0), vec2(56.0, 28.0));
-        let b = ui.interact(button, ui.scope_id().with(("join", &m.id, m.start)), Sense::click()).on_hover_text("Join in Teams on the web");
+        let b = ui.interact(button, ui.scope_id().with(("join", &m.id, m.start)), Sense::click()).on_hover_text("Join in Teams");
         let (fill, fg, stroke) = if live {
             (if b.hovered() { p.accent } else { p.accent_fill }, p.on_accent, Stroke::NONE)
         } else {

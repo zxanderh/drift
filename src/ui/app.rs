@@ -445,7 +445,7 @@ impl eframe::App for App {
                                 links.push(link);
                                 false
                             }
-                            None => true,
+                            None => !(self.prefs.options.teams_meeting_links && crate::teams::open_msteams_meeting(&open.url)),
                         },
                         _ => true,
                     });

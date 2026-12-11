@@ -1325,8 +1325,10 @@ impl Workspace {
             };
             let body = if m.join_url.is_some() { format!("{when}. Click to join.") } else { when };
             let (join, chat, tx, ctx2) = (m.join_url.clone(), m.chat.clone(), self.clicked.0.clone(), ctx.clone());
+            let desktop = self.options.teams_meeting_links;
             crate::notify::show(&m.subject, Some("Meeting"), &body, move || {
                 match (join, chat) {
+                    (Some(url), _) if desktop && crate::teams::open_msteams_meeting(&url) => {}
                     (Some(url), _) => ctx2.open_url(egui::OpenUrl::new_tab(url)),
                     (None, Some(chat)) => {
                         let _ = tx.send(chat);

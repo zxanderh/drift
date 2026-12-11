@@ -1259,6 +1259,61 @@ pub fn web_join(url: &str) -> String {
     }
 }
 
+/// A meeting link opened directly in the Teams desktop client, if it is a
+/// recognized Teams meeting link.
+pub fn msteams_meeting(link: &str) -> Option<String> {
+    let url = url::Url::parse(link).ok()?;
+    let host = url.host_str()?;
+    if url.scheme() != "https"
+        || !matches!(host, "teams.microsoft.com" | "teams.cloud.microsoft")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let route = if url.path() == "/_" { url.fragment()? } else { &url[url::Position::BeforePath..url::Position::AfterQuery] };
+    let path = route.split('?').next()?;
+    let is_meeting = ["/l/meetup-join/", "/meet/"]
+        .into_iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|id| !id.is_empty() && !id.starts_with('/')));
+    is_meeting.then(|| format!("msteams://{host}{route}"))
+}
+
+/// Hand the meeting to the system's protocol handler, with its web URL as fallback.
+pub fn open_msteams_meeting(link: &str) -> bool {
+    let Some(desktop) = msteams_meeting(link) else { return false };
+    let web = link.to_owned();
+    std::thread::Builder::new()
+        .name("meeting-link".into())
+        .spawn(move || {
+            if open_with_system(&desktop).is_err()
+                && let Err(error) = open_with_system(&web)
+            {
+                log_warn!("could not open the Teams meeting: {error}");
+            }
+        })
+        .is_ok()
+}
+
+#[cfg(unix)]
+fn open_with_system(url: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let status = Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("{opener} exited with {status}"))) }
+}
+
+#[cfg(windows)]
+fn open_with_system(url: &str) -> std::io::Result<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is a nul-terminated UTF-16 string and the other inputs are optional.
+    let result = unsafe { ShellExecuteW(null_mut(), null(), wide.as_ptr(), null(), null(), SW_SHOWNORMAL) } as isize;
+    if result > 32 { Ok(()) } else { Err(std::io::Error::other(format!("ShellExecuteW returned {result}"))) }
+}
+
 /// An emoji's image from Teams' own set (its key: `like`, `1f440_eyes`; a skin tone
 /// suffix like `-tone2` falls back to the plain one). No sign-in needed.
 pub fn emoji(key: &str) -> Result<Vec<u8>> {
@@ -1431,6 +1486,26 @@ mod tests {
         assert_eq!(in_app("https://evil.example/l/message/19:abc@thread.v2/1"), None);
         assert_eq!(in_app(&web_join("https://teams.microsoft.com/l/message/19:abc@thread.v2/1")), None);
         assert_eq!(in_app(&web_join("https://teams.cloud.microsoft/l/message/19:abc@thread.v2/1")), None);
+    }
+
+    #[test]
+    fn opens_only_teams_meeting_links_with_the_app_protocol() {
+        assert_eq!(
+            msteams_meeting("https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=a%2Fb"),
+            Some("msteams://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=a%2Fb".into())
+        );
+        assert_eq!(
+            msteams_meeting(&web_join("https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=a%2Fb")),
+            Some("msteams://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=a%2Fb".into())
+        );
+        assert_eq!(
+            msteams_meeting("https://teams.cloud.microsoft/meet/123456?p=a%2Bb"),
+            Some("msteams://teams.cloud.microsoft/meet/123456?p=a%2Bb".into())
+        );
+        assert_eq!(msteams_meeting("https://teams.microsoft.com/l/message/19:x/1"), None);
+        assert_eq!(msteams_meeting("https://evil.example/l/meetup-join/x"), None);
+        assert_eq!(msteams_meeting("https://alice@teams.microsoft.com/meet/123"), None);
+        assert_eq!(msteams_meeting("https://teams.microsoft.com/meet/"), None);
     }
 
     use super::*;

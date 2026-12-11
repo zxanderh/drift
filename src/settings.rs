@@ -232,6 +232,8 @@ pub struct Options {
     pub markdown_hints: bool,
     /// `:)` and the like become emoji as they're typed.
     pub emoticons: bool,
+    /// Open meeting join links directly in the Teams desktop app.
+    pub teams_meeting_links: bool,
 }
 
 impl Default for Options {
@@ -248,6 +250,7 @@ impl Default for Options {
             enter_sends: true,
             markdown_hints: true,
             emoticons: true,
+            teams_meeting_links: false,
         }
     }
 }
@@ -337,6 +340,7 @@ impl Prefs {
                     enter_sends: get("send_with") != Some("cmd-enter"),
                     markdown_hints: flag("markdown_hints", d.markdown_hints),
                     emoticons: flag("emoticons", d.emoticons),
+                    teams_meeting_links: flag("teams_meeting_links", d.teams_meeting_links),
                 }
             },
             paused_until: get("paused_until").and_then(|v| v.parse().ok()),
@@ -393,7 +397,7 @@ impl Prefs {
         }
     }
 
-    fn values(&self) -> [(&'static str, String); 27] {
+    fn values(&self) -> [(&'static str, String); 28] {
         let flag = |on: bool| if on { "true" } else { "false" }.to_string();
         let o = &self.options;
         let hidden_tabs: Vec<&str> = [(o.activity_tab, "activity"), (o.teams_tab, "teams"), (o.calendar_tab, "calendar")]
@@ -435,6 +439,7 @@ impl Prefs {
             ("sidebar", if self.sidebar == Sidebar::Full { String::new() } else { self.sidebar.key().into() }),
             ("tabs", self.tabs.join(",")),
             ("text_size", self.text_size.to_string()),
+            ("teams_meeting_links", flag(o.teams_meeting_links)),
             ("theme", self.theme.key().into()),
         ]
     }
@@ -460,7 +465,7 @@ fn merge(text: &str, changes: &[(&str, String)]) -> String {
 mod tests {
     use super::*;
 
-    const SAVED: &str = "accent=teal\nauto_update=false\nchannel_posts=false\ncompact=true\nconversation=19:abc@thread.v2\ndark_theme=slate\nemoticons=false\nfolded=meetings,team:19:t@thread.tacv2\nfollowing=19:prs@thread.tacv2\nhidden=19:old@thread.v2|1793000000000\nhidden_tabs=teams,calendar\nlight_theme=cool\nlist_previews=false\nlist_width=360\nmarkdown_hints=false\nmuted=19:x@thread.v2,19:y\nnotification_sound=false\nnotification_text=false\nnotifications=false\npaused_until=1793000000000\nrecent_emoji=yes,wave;0-weu-d1-abc\nrequests_seen=1793000000000\nsend_with=cmd-enter\nsidebar=rail\ntabs=19:abc@thread.v2,19:x@thread.v2\ntext_size=110\ntheme=light\n";
+    const SAVED: &str = "accent=teal\nauto_update=false\nchannel_posts=false\ncompact=true\nconversation=19:abc@thread.v2\ndark_theme=slate\nemoticons=false\nfolded=meetings,team:19:t@thread.tacv2\nfollowing=19:prs@thread.tacv2\nhidden=19:old@thread.v2|1793000000000\nhidden_tabs=teams,calendar\nlight_theme=cool\nlist_previews=false\nlist_width=360\nmarkdown_hints=false\nmuted=19:x@thread.v2,19:y\nnotification_sound=false\nnotification_text=false\nnotifications=false\npaused_until=1793000000000\nrecent_emoji=yes,wave;0-weu-d1-abc\nrequests_seen=1793000000000\nsend_with=cmd-enter\nsidebar=rail\ntabs=19:abc@thread.v2,19:x@thread.v2\nteams_meeting_links=true\ntext_size=110\ntheme=light\n";
 
     #[test]
     fn reads_a_saved_file() {
@@ -476,6 +481,7 @@ mod tests {
         assert!(o.activity_tab && !o.teams_tab && !o.calendar_tab);
         assert!(o.compact && !o.list_previews && !o.sound && !o.notification_text && !o.channel_posts);
         assert!(!o.enter_sends && !o.markdown_hints && !o.emoticons);
+        assert!(o.teams_meeting_links);
         assert_eq!(p.paused_until, Some(1793000000000));
         assert_eq!(p.requests_seen, 1793000000000);
     }

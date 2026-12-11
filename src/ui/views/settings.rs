@@ -233,6 +233,9 @@ fn layout(ui: &mut Ui, o: Options) -> Option<Request> {
     if switch_row(ui, "Compact", "Tighter rows in the list, smaller message bubbles", o.compact) {
         to.compact = !o.compact;
     }
+    if switch_row(ui, "Open meeting links in Teams", "Use the Teams desktop app when available", o.teams_meeting_links) {
+        to.teams_meeting_links = !o.teams_meeting_links;
+    }
     (to != o).then_some(Request::Options(to))
 }
 
