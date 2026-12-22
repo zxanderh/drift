@@ -76,9 +76,8 @@ pub struct Workspace {
     active: bool,
     activity_report: Load<(), Error>,
     /// Activity's items (mentions, replies, reactions) from all its feeds, newest last;
-    /// None until loaded. Which feed each came from (by id), and each feed's newest item.
-    pub activity: Option<Vec<Message>>,
-    activity_feed: HashMap<String, String>,
+    /// None until loaded. Also each feed's newest item, including hidden posts.
+    pub activity: Option<Vec<ActivityItem>>,
     activity_newest: HashMap<String, ReadTarget>,
     activity_load: Load<Vec<(String, Vec<Message>)>, Error>,
     activity_at: Option<Instant>,
@@ -337,6 +336,20 @@ enum Chore {
     PinMessage,
 }
 
+/// An Activity item's id is local to its feed. The source chat or channel
+/// has its own, independent read position.
+#[derive(Clone)]
+pub struct ActivityItem {
+    feed: String,
+    pub message: Message,
+}
+
+impl ActivityItem {
+    fn position(&self) -> Option<(&str, i64)> {
+        Some((&self.feed, self.message.id.parse().ok()?))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ReadPosition {
     up_to: i64,
@@ -512,7 +525,6 @@ impl Workspace {
             active: false,
             activity_report: Load::Idle,
             activity: None,
-            activity_feed: HashMap::new(),
             activity_newest: HashMap::new(),
             activity_load: Load::Idle,
             activity_at: None,
@@ -2532,14 +2544,15 @@ impl Workspace {
     /// Activity from its feeds, as one list by time. Posts in channels followed in Teams
     /// (the notifications feed has every one) are left out: they're in their channels.
     /// The feeds' items as Activity shows them; those new since the last time.
-    fn took_activity(&mut self, feeds: Vec<(String, Vec<Message>)>) -> Vec<Message> {
+    fn took_activity(&mut self, feeds: Vec<(String, Vec<Message>)>) -> Vec<ActivityItem> {
         let before = (self.activity.is_some()).then(|| std::mem::take(&mut self.activity_newest));
-        self.activity_feed.clear();
         self.activity_newest.clear();
         let mut items = Vec::new();
         let mut new = Vec::new();
         for (feed, messages) in feeds {
             let seen = before.as_ref().map(|b| b.get(&feed).map_or(0, |target| target.id));
+            // The directory may already reflect a read in another client.
+            let read = self.feed_read_up_to(&feed);
             if let Some(newest) = messages.iter().filter_map(Message::read_target).max_by_key(|target| target.id) {
                 self.activity_newest.insert(feed.clone(), newest);
             }
@@ -2547,24 +2560,28 @@ impl Workspace {
                 if m.source.as_ref().is_some_and(|s| s.what == "follow") {
                     continue;
                 }
-                if seen.is_some_and(|seen| m.id.parse::<i64>().is_ok_and(|id| id > seen)) {
-                    new.push(m.clone());
+                let item = ActivityItem { feed: feed.clone(), message: m };
+                if let Some(seen) = seen
+                    && let Some((_, id)) = item.position()
+                    && id > seen
+                    && read.is_none_or(|read| id > read)
+                {
+                    new.push(item.clone());
                 }
-                self.activity_feed.insert(m.id.clone(), feed.clone());
-                items.push(m);
+                items.push(item);
             }
         }
-        items.sort_by_key(|m| m.at);
+        items.sort_by_key(|item| item.message.at);
         self.activity = Some(items);
-        new.sort_by_key(|m| m.at);
+        new.sort_by_key(|item| item.message.at);
         new
     }
 
     /// New Activity items: a notification each (a click opens Activity). Mentions in
     /// chats aren't, as the chat's own message already was; followed channels' posts
     /// aren't in Activity's items at all (the channels notify themselves).
-    fn notify_activity(&self, ctx: &egui::Context, new: &[Message]) {
-        if !self.may_notify() {
+    fn notify_activity(&mut self, ctx: &egui::Context, new: &[ActivityItem]) {
+        if !self.may_notify() || self.viewing_activity(ctx) {
             return;
         }
         let directory = self.directory.as_ref();
@@ -2573,10 +2590,9 @@ impl Workspace {
             let chat = directory.and_then(|d| d.conversation(&source.conversation));
             source.what.starts_with("mention") && chat.is_some_and(|c| matches!(c.kind, Kind::Chat | Kind::Meeting) && !c.muted)
         };
-        let new: Vec<&Message> = new.iter().filter(|m| m.author.id != self.me_id && !told_by_chat(m)).collect();
-        let Some(feed) = new.first().and_then(|m| self.activity_feed.get(&m.id)).cloned() else { return };
-        let click = || {
-            let (tx, feed, ctx) = (self.clicked.0.clone(), feed.clone(), ctx.clone());
+        let new: Vec<_> = new.iter().filter(|item| item.message.author.id != self.me_id && !told_by_chat(&item.message)).collect();
+        let click = |feed: &str| {
+            let (tx, feed, ctx) = (self.clicked.0.clone(), feed.to_owned(), ctx.clone());
             move || {
                 let _ = tx.send(feed);
                 ctx.request_repaint();
@@ -2584,19 +2600,27 @@ impl Workspace {
         };
         if new.len() > 3 {
             let who: Vec<&str> =
-                new.iter().map(|m| m.author.name.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-            crate::notify::show(&format!("{} new in Activity", new.len()), None, &who.join(", "), click());
+                new.iter().map(|item| item.message.author.name.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            let items: Vec<_> = new.iter().filter_map(|item| item.position()).collect();
+            let title = format!("{} new in Activity", items.len());
+            self.chat_notifications.show_activity(&items, &title, None, &who.join(", "), click(&new[0].feed));
             return;
         }
-        for m in new {
+        for item in new {
+            let Some(position) = item.position() else { continue };
+            let m = &item.message;
             let source = m.source.as_ref();
             let verb = source.map_or("", |s| s.verb());
             let title = if verb.is_empty() { m.author.name.clone() } else { format!("{} {verb}", m.author.name) };
             let place = source.map(|s| s.title.as_str()).filter(|t| !t.is_empty());
             let body: String = crate::model::text::said(&m.body).chars().take(160).collect();
             let body = self.told(body, false);
-            crate::notify::show(&title, place, &body, click());
+            self.chat_notifications.show_activity(&[position], &title, place, &body, click(&item.feed));
         }
+    }
+
+    fn viewing_activity(&self, ctx: &egui::Context) -> bool {
+        self.section == Section::Activity && ctx.input(|i| i.viewport().focused.unwrap_or(true))
     }
 
     /// Up to which item a feed has been read.
@@ -2606,10 +2630,10 @@ impl Workspace {
 
     /// Whether an item is after what its feed had been read up to (`then`: when Activity
     /// was opened, else now).
-    fn after_read(&self, item: &Message, then: Option<&HashMap<String, i64>>) -> bool {
-        let Some(feed) = self.activity_feed.get(&item.id) else { return false };
-        let read = then.map_or_else(|| self.feed_read_up_to(feed), |t| t.get(feed).copied().or_else(|| self.feed_read_up_to(feed)));
-        read.is_some_and(|read| item.id.parse::<i64>().is_ok_and(|id| id > read))
+    fn after_read(&self, item: &ActivityItem, then: Option<&HashMap<String, i64>>) -> bool {
+        let Some((feed, id)) = item.position() else { return false };
+        let read = then.and_then(|positions| positions.get(feed).copied()).or_else(|| self.feed_read_up_to(feed));
+        read.is_some_and(|read| id > read)
     }
 
     /// How many activity items came after what was last read (before the feeds are
@@ -2623,7 +2647,7 @@ impl Workspace {
     }
 
     /// Whether an activity item is new: after what was read when Activity was opened.
-    pub fn activity_is_new(&self, item: &Message) -> bool {
+    pub fn activity_is_new(&self, item: &ActivityItem) -> bool {
         self.after_read(item, self.activity_new_after.as_ref())
     }
 
@@ -2634,12 +2658,9 @@ impl Workspace {
             self.activity_new_after = None;
             return;
         }
-        if self.activity_unread() == 0 {
+        // The unread count can be zero for a feed without a read position yet.
+        if !self.viewing_activity(ctx) || self.activity.as_ref().is_none_or(Vec::is_empty) {
             return;
-        }
-        if self.activity_new_after.is_none() {
-            let then = self.activity_newest.keys().filter_map(|f| Some((f.clone(), self.feed_read_up_to(f)?))).collect();
-            self.activity_new_after = Some(then);
         }
         let Some(directory) = self.directory.as_ref() else { return };
         let feeds: Vec<_> = self
@@ -2648,6 +2669,10 @@ impl Workspace {
             .filter(|(id, newest)| directory.conversation(id).is_some_and(|feed| feed.read_up_to.is_none_or(|read| read < newest.id)))
             .map(|(id, newest)| (id.clone(), newest.clone()))
             .collect();
+        if !feeds.is_empty() && self.activity_new_after.is_none() {
+            let then = self.activity_newest.keys().filter_map(|f| Some((f.clone(), self.feed_read_up_to(f)?))).collect();
+            self.activity_new_after = Some(then);
+        }
         for (id, newest) in feeds {
             self.set_read_position(ctx, &id, newest);
         }
@@ -3169,7 +3194,7 @@ mod tests {
         ws.took_activity(feeds.iter().map(|f| (f.clone(), crate::demo::Demo.messages(f).unwrap())).collect());
         let items = ws.activity.clone().unwrap();
         // The followed channel's post is left out; the rest by time.
-        let what: Vec<&str> = items.iter().map(|m| m.source.as_ref().unwrap().what.as_str()).collect();
+        let what: Vec<&str> = items.iter().map(|item| item.message.source.as_ref().unwrap().what.as_str()).collect();
         assert_eq!(what, ["mention", "reactionInChat", "reply", "mention"]);
         // Each against its own feed: two new mentions, and the reaction.
         assert_eq!(ws.activity_unread(), 3);
@@ -3187,6 +3212,45 @@ mod tests {
     }
 
     #[test]
+    fn activity_waits_for_focus_and_reads_feeds_without_a_previous_position() {
+        let mut ws = workspace("19:maya");
+        let feed = "48:notifications";
+        let mut directory = crate::demo::Demo.directory().unwrap();
+        directory.conversations.iter_mut().find(|c| c.id == feed).unwrap().read_up_to = None;
+        ws.directory = Some(directory);
+        ws.took_activity(vec![(feed.into(), crate::demo::Demo.messages(feed).unwrap())]);
+        ws.section = Section::Activity;
+        let background = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(false);
+        background.begin_pass(input);
+        ws.read_activity(&background);
+        assert_eq!(ws.feed_read_up_to(feed), None);
+        assert!(ws.read_updates.is_empty());
+
+        ws.read_activity(&egui::Context::default());
+        assert_eq!(ws.feed_read_up_to(feed), Some(4102));
+    }
+
+    #[test]
+    fn activity_read_elsewhere_does_not_notify_on_a_late_fetch() {
+        let mut ws = workspace("19:maya");
+        let mut directory = crate::demo::Demo.directory().unwrap();
+        directory.conversations.iter_mut().find(|c| c.id == "48:mentions").unwrap().read_up_to = Some(4200);
+        ws.directory = Some(directory);
+        ws.took_activity(vec![]);
+
+        let mut mention = crate::demo::Demo.messages("48:mentions").unwrap().pop().unwrap();
+        let mut reaction = crate::demo::Demo.messages("48:notifications").unwrap().remove(0);
+        mention.id = "4200".into();
+        reaction.id = "4200".into();
+        let new = ws.took_activity(vec![("48:notifications".into(), vec![reaction]), ("48:mentions".into(), vec![mention])]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].feed, "48:notifications");
+        assert_eq!(ws.activity_unread(), 1);
+    }
+
+    #[test]
     fn new_activity_items_are_told_once() {
         let mut ws = workspace("19:maya");
         ws.directory = Some(crate::demo::Demo.directory().unwrap());
@@ -3201,7 +3265,7 @@ mod tests {
         follow.id = "4201".into();
         feeds[1].1.extend([reaction, follow]);
         let new = ws.took_activity(feeds);
-        assert_eq!(new.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["4200"]);
+        assert_eq!(new.iter().filter_map(ActivityItem::position).collect::<Vec<_>>(), [("48:notifications", 4200)]);
     }
 
     #[test]

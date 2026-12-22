@@ -76,11 +76,14 @@ pub fn show(title: &str, subtitle: Option<&str>, body: &str, on_click: impl FnOn
     }
 }
 
-/// One tray notification per conversation on Linux. Ubuntu Dock counts the tray entries.
+/// Linux tray entries count toward the Ubuntu Dock badge. Chats replace their
+/// previous entry, while Activity can show several items from the same feed.
 #[derive(Default)]
 pub struct ChatNotifications {
     #[cfg(all(unix, not(target_os = "macos")))]
     shown: std::collections::HashMap<String, (i64, async_channel::Sender<()>)>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    activity: std::collections::HashMap<String, Vec<(i64, async_channel::Sender<()>)>>,
 }
 
 impl ChatNotifications {
@@ -108,10 +111,48 @@ impl ChatNotifications {
         show(title, subtitle, body, on_click);
     }
 
+    pub fn show_activity(
+        &mut self,
+        items: &[(&str, i64)],
+        title: &str,
+        subtitle: Option<&str>,
+        body: &str,
+        on_click: impl FnOnce() + Send + 'static,
+    ) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let closed = self.track_activity(items);
+            show_unix(title, subtitle, body, Some(closed), on_click);
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        {
+            let _ = items;
+            show(title, subtitle, body, on_click);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn track_activity(&mut self, items: &[(&str, i64)]) -> async_channel::Receiver<()> {
+        for entries in self.activity.values_mut() {
+            entries.retain(|(_, dismiss)| !dismiss.is_closed());
+        }
+        let (dismiss, closed) = async_channel::bounded(1);
+        // A summary spanning several feeds closes when its last item is read.
+        for &(feed, id) in items {
+            self.activity.entry(feed.to_owned()).or_default().push((id, dismiss.clone()));
+        }
+        closed
+    }
+
     pub fn read_up_to(&mut self, chat: &str, id: i64) {
         #[cfg(all(unix, not(target_os = "macos")))]
-        if self.shown.get(chat).is_some_and(|(shown, _)| *shown <= id) {
-            self.shown.remove(chat);
+        {
+            if self.shown.get(chat).is_some_and(|(shown, _)| *shown <= id) {
+                self.shown.remove(chat);
+            }
+            if let Some(entries) = self.activity.get_mut(chat) {
+                entries.retain(|(shown, _)| *shown > id);
+            }
         }
         let _ = (chat, id);
     }
@@ -120,6 +161,24 @@ impl ChatNotifications {
 #[cfg(all(test, unix, not(target_os = "macos")))]
 mod tests {
     use super::ChatNotifications;
+
+    #[test]
+    fn activity_entries_follow_each_feeds_read_position() {
+        let mut notifications = ChatNotifications::default();
+        let first = notifications.track_activity(&[("mentions", 10)]);
+        let later = notifications.track_activity(&[("mentions", 20)]);
+        let reaction = notifications.track_activity(&[("notifications", 10)]);
+        let summary = notifications.track_activity(&[("mentions", 10), ("mentions", 20), ("notifications", 10)]);
+
+        notifications.read_up_to("mentions", 10);
+        assert!(first.is_closed());
+        assert!(!later.is_closed() && !reaction.is_closed() && !summary.is_closed());
+        notifications.read_up_to("notifications", 10);
+        assert!(reaction.is_closed());
+        assert!(!summary.is_closed());
+        notifications.read_up_to("mentions", 20);
+        assert!(later.is_closed() && summary.is_closed());
+    }
 
     #[test]
     fn reading_dismisses_only_the_matching_chat_at_or_before_the_read_position() {

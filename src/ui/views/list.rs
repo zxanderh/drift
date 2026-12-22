@@ -2,11 +2,11 @@
 //! chips, teams with their channels, meeting chats, or the activity feed. Each row
 //! has a picture, the name, the newest message and when it came.
 
-use crate::model::{Conversation, Directory, Kind, Message, Picture, time};
+use crate::model::{Conversation, Directory, Kind, Picture, time};
 use crate::ui::style::icons::{self, Icon};
 use crate::ui::style::{colors, metrics, typography as ty};
 use crate::ui::widgets;
-use crate::ui::workspace::{Chip, Section, Side, Workspace};
+use crate::ui::workspace::{ActivityItem, Chip, Section, Side, Workspace};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, TextureId, Ui, pos2, vec2};
 
 /// Meeting chats listed under Recent (the newest); the Meetings tab has them all.
@@ -724,14 +724,20 @@ fn activity(ui: &mut Ui, ws: &mut Workspace, d: &Directory) {
         ui.vertical_centered(|ui| ui.spinner());
         return;
     };
-    let shown: Vec<&Message> =
-        items.iter().rev().filter(|m| matches(ws, &m.author.name) || m.source.as_ref().is_some_and(|s| matches(ws, &s.title))).collect();
+    let shown: Vec<_> = items
+        .iter()
+        .rev()
+        .filter(|item| {
+            let m = &item.message;
+            matches(ws, &m.author.name) || m.source.as_ref().is_some_and(|s| matches(ws, &s.title))
+        })
+        .collect();
     if shown.is_empty() {
         empty(ui, "No mentions, replies or reactions yet.");
     }
     ui.add_space(4.0);
-    for m in shown {
-        activity_row(ui, ws, d, m);
+    for item in shown {
+        activity_row(ui, ws, d, item);
     }
 }
 
@@ -1029,7 +1035,8 @@ fn link(ws: &Workspace, c: &Conversation) -> String {
 }
 
 /// An activity item: who, what they did, where, what they wrote, and when.
-fn activity_row(ui: &mut Ui, ws: &mut Workspace, d: &Directory, m: &Message) {
+fn activity_row(ui: &mut Ui, ws: &mut Workspace, d: &Directory, item: &ActivityItem) {
+    let m = &item.message;
     let p = colors();
     let Some(source) = &m.source else { return };
     let selected = ws.open.as_deref() == Some(source.conversation.as_str()) && ws.focus.is_some() && ws.focus == source.message;
@@ -1048,7 +1055,7 @@ fn activity_row(ui: &mut Ui, ws: &mut Workspace, d: &Directory, m: &Message) {
     let time_w = galley.size().x;
     ui.painter().galley(pos2(rect.right() - 12.0 - time_w, rect.top() + 9.0), galley, p.faint);
     // New since Activity was last looked at.
-    if ws.activity_is_new(m) {
+    if ws.activity_is_new(item) {
         ui.painter().circle_filled(pos2(rect.right() - 17.0, rect.bottom() - 15.0), 4.5, p.accent_fill);
     }
 
